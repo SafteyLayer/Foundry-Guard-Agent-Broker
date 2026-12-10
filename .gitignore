@@ -1,0 +1,19 @@
+# SQLite database & WAL files
+*.db
+*.db-wal
+*.db-shm
+
+# Environment & local secrets
+.env
+.env.*
+
+# Python bytecode & virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS & editor files
+.DS_Store
+.replit
+replit.nix
