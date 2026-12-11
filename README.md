@@ -4,6 +4,9 @@
 
 Foundry-Guard sits between AI agents and external APIs—minting single-use, time-locked (`TTL`) ephemeral tokens, enforcing dollar and scope guardrails, scrubbing leaked secrets from upstream LLM responses, and logging every action to a tamper-evident `SHA-256` hash-chained SQLite ledger.
 
+<img width="1439" height="814" alt="Screenshot 2026-12-11 at 12 12 27 PM" src="https://github.com/user-attachments/assets/f60dcc89-f7b2-4fd6-982c-7f7049816c6d" />
+
+
 ## Core Security Guarantees
 - **Zero Master Key Exposure (`0.0%`):** Master secrets (`GROQ_API_KEY`, `OPENAI_API_KEY`, `STRIPE_SECRET_KEY`) remain strictly server-side (`os.environ`).
 - **Atomic Replay Protection:** Uses SQLite `WAL` mode with `BEGIN IMMEDIATE` compare-and-swap token burning (`UPDATE tokens SET used = 1 WHERE token = ? AND used = 0 AND exp > ?`).
