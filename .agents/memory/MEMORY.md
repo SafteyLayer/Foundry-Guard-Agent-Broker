@@ -1,1 +1,2 @@
 - [SQLite WAL shared connection](sqlite-wal-locking.md) — reuse one RLock-guarded SQLite WAL connection in broker.py; per-request sqlite3.connect() stalls under concurrent polling.
+- [Agent provenance taint](agent-provenance-taint.md) — taint remains sticky across trusted reads, and MCP calls must await recording each response before authorizing the next tool call.

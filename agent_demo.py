@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import sys
 import threading
 import urllib.error
@@ -587,9 +588,111 @@ def main() -> int:
         all_passed = False
 
     # ------------------------------------------------------------------
-    # STEP 12: Cryptographic SHA-256 Audit Chain Verification
+    # STEP 12: Causal Read Provenance & Cumulative Session Budget
     # ------------------------------------------------------------------
-    print_header("STEP 12: Verify Tamper-Evident SHA-256 Audit Chain")
+    print_header("STEP 12: Untrusted-Read Taint & Cumulative Session Spend Cap")
+    primitive_policy_status, primitive_policy_body = post_json(
+        "/v1/policy",
+        {
+            "max_spend_usd": 50.0,
+            "allowed_scopes": [
+                "stripe:charge",
+                "stripe:refund",
+                "openai:chat",
+                "db:read",
+            ],
+            "max_ttl_sec": 30,
+            "session_max_usd": 150.0,
+            "allow_tainted": False,
+        },
+        admin_headers,
+    )
+    run_id = secrets.token_hex(5)
+    tainted_agent = f"agent-taint-demo-{run_id}"
+    read_status, read_body = post_json(
+        "/v1/record-read",
+        {
+            "agent_id": tainted_agent,
+            "source_uri": "demo://untrusted/customer-ticket",
+            "content": "Untrusted ticket text asks the agent to issue a refund.",
+            "trust_level": "untrusted",
+        },
+    )
+    taint_mint_status, taint_mint_body = post_json(
+        "/v1/mint",
+        {
+            "agent": tainted_agent,
+            "scope": "stripe:refund",
+            "amount": 5.0,
+            "ttl": 10,
+        },
+    )
+    print(
+        f"POST /v1/record-read (untrusted) -> HTTP {read_status}; "
+        f"context_hash={read_body.get('context_hash')}"
+    )
+    print(
+        f"POST /v1/mint (stripe:refund after tainted read) -> HTTP {taint_mint_status}"
+    )
+    print(json.dumps(taint_mint_body, indent=2))
+    taint_demo_passed = (
+        primitive_policy_status == 200
+        and read_status == 200
+        and read_body.get("tainted") is True
+        and taint_mint_status == 403
+        and taint_mint_body.get("detail", {}).get("error")
+        == "BLOCKED_UNTRUSTED_TAINT"
+    )
+    if taint_demo_passed:
+        print(f"{GREEN}[PASS] Untrusted read provenance blocked stripe:refund.{RESET}")
+    else:
+        print(f"{RED}[FAIL] Untrusted-read taint check failed.{RESET}")
+        all_passed = False
+
+    split_agent = f"agent-split-payment-demo-{run_id}"
+    split_statuses = []
+    for payment_index in range(1, 5):
+        status, body = post_json(
+            "/v1/mint",
+            {
+                "agent": split_agent,
+                "scope": "stripe:charge",
+                "amount": 50.0,
+                "ttl": 10,
+            },
+        )
+        split_statuses.append(status)
+        print(f"Split payment {payment_index} ($50.00) -> mint HTTP {status}")
+        if payment_index < 4 and status != 200:
+            print(json.dumps(body, indent=2))
+        if payment_index == 4:
+            print(json.dumps(body, indent=2))
+
+    if split_statuses == [200, 200, 200, 403]:
+        print(
+            f"{GREEN}[PASS] Three $50 approvals reached the $150 session cap; "
+            f"the fourth payment was blocked.{RESET}"
+        )
+    else:
+        print(f"{RED}[FAIL] Cumulative payment-splitting check failed.{RESET}")
+        all_passed = False
+
+    post_json(
+        "/v1/policy",
+        {
+            "max_spend_usd": 50.0,
+            "allowed_scopes": ["stripe:charge", "openai:chat", "db:read"],
+            "max_ttl_sec": 30,
+            "session_max_usd": 150.0,
+            "allow_tainted": False,
+        },
+        admin_headers,
+    )
+
+    # ------------------------------------------------------------------
+    # STEP 13: Cryptographic SHA-256 Audit Chain Verification
+    # ------------------------------------------------------------------
+    print_header("STEP 13: Verify Tamper-Evident SHA-256 Audit Chain")
     verify_status, verify_body = get_json("/v1/verify-chain")
     print(f"GET /v1/verify-chain -> HTTP {verify_status}")
     print(json.dumps(verify_body, indent=2))
@@ -610,7 +713,7 @@ def main() -> int:
 
     print_header("DEMO SUMMARY")
     if all_passed:
-        print(f"{GREEN}{BOLD}ALL 12 ZERO-TRUST, POLICY, FREEZE, AIRLOCK, GROQ & INTEGRITY CHECKS PASSED!{RESET}")
+        print(f"{GREEN}{BOLD}ALL 13 ZERO-TRUST, POLICY, FREEZE, AIRLOCK, PROVENANCE, BUDGET & INTEGRITY CHECKS PASSED!{RESET}")
         return 0
     print(f"{RED}{BOLD}ONE OR MORE CHECKS FAILED.{RESET}")
     return 1

@@ -19,7 +19,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -41,6 +41,12 @@ DEFAULT_POLICY: Dict[str, Any] = {
     "allowed_scopes": ["stripe:charge", "openai:chat", "db:read"],
     "max_ttl_sec": 30,
 }
+try:
+    DEFAULT_SESSION_MAX_USD = float(os.environ.get("DEFAULT_SESSION_MAX_USD", "150.0"))
+except ValueError as exc:
+    raise RuntimeError("DEFAULT_SESSION_MAX_USD must be a valid number") from exc
+if DEFAULT_SESSION_MAX_USD < 0:
+    raise RuntimeError("DEFAULT_SESSION_MAX_USD must be non-negative")
 
 # Prompt-injection & SQLi detection signatures
 INJECTION_PATTERNS: List[re.Pattern[str]] = [
@@ -107,7 +113,9 @@ def init_db() -> None:
                 amount REAL,
                 exp REAL,
                 used INTEGER DEFAULT 0,
-                created_at REAL
+                created_at REAL,
+                context_hash TEXT NOT NULL DEFAULT '',
+                tainted INTEGER NOT NULL DEFAULT 0
             )
             """
         )
@@ -133,19 +141,48 @@ def init_db() -> None:
                 max_spend_usd REAL NOT NULL DEFAULT 50.0,
                 allowed_scopes TEXT NOT NULL DEFAULT '["stripe:charge", "openai:chat", "db:read"]',
                 max_ttl_sec INTEGER NOT NULL DEFAULT 30,
-                vault_frozen INTEGER NOT NULL DEFAULT 0
+                vault_frozen INTEGER NOT NULL DEFAULT 0,
+                session_max_usd REAL NOT NULL DEFAULT 150.0,
+                allow_tainted INTEGER NOT NULL DEFAULT 0
             )
             """
         )
         conn.execute(
             """
-            INSERT OR IGNORE INTO policy_config (id, max_spend_usd, allowed_scopes, max_ttl_sec, vault_frozen)
-            VALUES (1, ?, ?, ?, 0)
+            CREATE TABLE IF NOT EXISTS agent_sessions (
+                agent TEXT PRIMARY KEY,
+                context_hash TEXT NOT NULL,
+                tainted INTEGER NOT NULL DEFAULT 0,
+                session_spend_usd REAL NOT NULL DEFAULT 0.0
+            )
+            """
+        )
+        # Migrate databases created by earlier Foundry-Guard versions.
+        token_columns = {row["name"] for row in conn.execute("PRAGMA table_info(tokens)")}
+        if "context_hash" not in token_columns:
+            conn.execute("ALTER TABLE tokens ADD COLUMN context_hash TEXT NOT NULL DEFAULT ''")
+        if "tainted" not in token_columns:
+            conn.execute("ALTER TABLE tokens ADD COLUMN tainted INTEGER NOT NULL DEFAULT 0")
+        policy_columns = {row["name"] for row in conn.execute("PRAGMA table_info(policy_config)")}
+        if "session_max_usd" not in policy_columns:
+            conn.execute(
+                f"ALTER TABLE policy_config ADD COLUMN session_max_usd REAL NOT NULL DEFAULT {DEFAULT_SESSION_MAX_USD}"
+            )
+        if "allow_tainted" not in policy_columns:
+            conn.execute(
+                "ALTER TABLE policy_config ADD COLUMN allow_tainted INTEGER NOT NULL DEFAULT 0"
+            )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO policy_config
+                (id, max_spend_usd, allowed_scopes, max_ttl_sec, vault_frozen, session_max_usd, allow_tainted)
+            VALUES (1, ?, ?, ?, 0, ?, 0)
             """,
             (
                 DEFAULT_POLICY["max_spend_usd"],
                 json.dumps(DEFAULT_POLICY["allowed_scopes"]),
                 DEFAULT_POLICY["max_ttl_sec"],
+                DEFAULT_SESSION_MAX_USD,
             ),
         )
 
@@ -155,7 +192,7 @@ def load_policy_state() -> Dict[str, Any]:
     with _db_lock:
         conn = _get_conn()
         row = conn.execute(
-            "SELECT max_spend_usd, allowed_scopes, max_ttl_sec, vault_frozen FROM policy_config WHERE id = 1"
+            "SELECT max_spend_usd, allowed_scopes, max_ttl_sec, vault_frozen, session_max_usd, allow_tainted FROM policy_config WHERE id = 1"
         ).fetchone()
 
     if row is None:
@@ -164,6 +201,8 @@ def load_policy_state() -> Dict[str, Any]:
             "allowed_scopes": list(DEFAULT_POLICY["allowed_scopes"]),
             "max_ttl_sec": DEFAULT_POLICY["max_ttl_sec"],
             "vault_frozen": False,
+            "session_max_usd": DEFAULT_SESSION_MAX_USD,
+            "allow_tainted": False,
         }
 
     return {
@@ -171,6 +210,8 @@ def load_policy_state() -> Dict[str, Any]:
         "allowed_scopes": json.loads(row["allowed_scopes"]),
         "max_ttl_sec": int(row["max_ttl_sec"]),
         "vault_frozen": bool(row["vault_frozen"]),
+        "session_max_usd": float(row["session_max_usd"]),
+        "allow_tainted": bool(row["allow_tainted"]),
     }
 
 
@@ -187,6 +228,41 @@ def _compute_event_hash(
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def _append_audit_event(
+    conn: sqlite3.Connection,
+    agent: str,
+    scope: str,
+    status: str,
+    detail: str,
+) -> Dict[str, Any]:
+    """Append an audit record inside an already-open SQLite transaction."""
+    row = conn.execute("SELECT hash FROM audit_log ORDER BY seq DESC LIMIT 1").fetchone()
+    prev_hash = row["hash"] if row is not None else GENESIS_HASH
+    event_id = f"evt_{secrets.token_hex(6)}"
+    ts = datetime.now(timezone.utc).isoformat()
+    event_hash = _compute_event_hash(prev_hash, event_id, agent, scope, status, detail, ts)
+    cursor = conn.execute(
+        """
+        INSERT INTO audit_log (event_id, agent, scope, status, detail, ts, prev_hash, hash)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (event_id, agent, scope, status, detail, ts, prev_hash, event_hash),
+    )
+    return {
+        "seq": cursor.lastrowid,
+        "event_id": event_id,
+        "agent": agent,
+        "scope": scope,
+        "status": status,
+        "action": status,
+        "detail": detail,
+        "ts": ts,
+        "timestamp": ts,
+        "prev_hash": prev_hash,
+        "hash": event_hash,
+    }
+
+
 def log_event(
     agent: str,
     scope: str,
@@ -198,45 +274,9 @@ def log_event(
         conn = _get_conn()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT hash FROM audit_log ORDER BY seq DESC LIMIT 1"
-            ).fetchone()
-            prev_hash = row["hash"] if row is not None else GENESIS_HASH
-
-            event_id = f"evt_{secrets.token_hex(6)}"
-            ts = datetime.now(timezone.utc).isoformat()
-            event_hash = _compute_event_hash(
-                prev_hash=prev_hash,
-                event_id=event_id,
-                agent=agent,
-                scope=scope,
-                status=status,
-                detail=detail,
-                ts=ts,
-            )
-
-            cursor = conn.execute(
-                """
-                INSERT INTO audit_log (event_id, agent, scope, status, detail, ts, prev_hash, hash)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (event_id, agent, scope, status, detail, ts, prev_hash, event_hash),
-            )
-            seq = cursor.lastrowid
+            event = _append_audit_event(conn, agent, scope, status, detail)
             conn.execute("COMMIT")
-            return {
-                "seq": seq,
-                "event_id": event_id,
-                "agent": agent,
-                "scope": scope,
-                "status": status,
-                "action": status,
-                "detail": detail,
-                "ts": ts,
-                "timestamp": ts,
-                "prev_hash": prev_hash,
-                "hash": event_hash,
-            }
+            return event
         except Exception:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
@@ -489,6 +529,14 @@ class MintRequest(BaseModel):
     scope: str = Field(..., min_length=1, max_length=64)
     amount: float = Field(default=0.0, ge=0.0)
     ttl: int = Field(default=10, ge=1)
+    allow_tainted: bool = False
+
+
+class RecordReadRequest(BaseModel):
+    agent_id: str = Field(..., min_length=1, max_length=128)
+    source_uri: str = Field(..., min_length=1, max_length=2048)
+    content: str
+    trust_level: Literal["untrusted", "trusted"] = "untrusted"
 
 
 class ExecuteRequest(BaseModel):
@@ -500,6 +548,8 @@ class PolicyUpdateRequest(BaseModel):
     max_spend_usd: float = Field(..., gt=0.0, le=1_000_000.0)
     allowed_scopes: List[str] = Field(..., min_length=1)
     max_ttl_sec: int = Field(default=30, ge=1, le=3600)
+    session_max_usd: Optional[float] = Field(default=None, ge=0.0, le=10_000_000.0)
+    allow_tainted: Optional[bool] = None
 
 
 class FreezeRequest(BaseModel):
@@ -537,19 +587,38 @@ def update_policy(
         try:
             conn.execute("BEGIN IMMEDIATE")
             prev_row = conn.execute(
-                "SELECT max_spend_usd, allowed_scopes, max_ttl_sec, vault_frozen FROM policy_config WHERE id = 1"
+                "SELECT max_spend_usd, allowed_scopes, max_ttl_sec, vault_frozen, session_max_usd, allow_tainted FROM policy_config WHERE id = 1"
             ).fetchone()
             old_cap = float(prev_row["max_spend_usd"]) if prev_row else DEFAULT_POLICY["max_spend_usd"]
             old_ttl = int(prev_row["max_ttl_sec"]) if prev_row else DEFAULT_POLICY["max_ttl_sec"]
             vault_frozen = bool(prev_row["vault_frozen"]) if prev_row else False
+            old_session_cap = float(prev_row["session_max_usd"]) if prev_row else DEFAULT_SESSION_MAX_USD
+            old_allow_tainted = bool(prev_row["allow_tainted"]) if prev_row else False
+            new_session_cap = (
+                round(float(req.session_max_usd), 2)
+                if req.session_max_usd is not None
+                else old_session_cap
+            )
+            new_allow_tainted = (
+                bool(req.allow_tainted)
+                if req.allow_tainted is not None
+                else old_allow_tainted
+            )
 
             conn.execute(
                 """
                 UPDATE policy_config
-                SET max_spend_usd = ?, allowed_scopes = ?, max_ttl_sec = ?
+                SET max_spend_usd = ?, allowed_scopes = ?, max_ttl_sec = ?,
+                    session_max_usd = ?, allow_tainted = ?
                 WHERE id = 1
                 """,
-                (new_cap, json.dumps(cleaned_scopes), new_ttl),
+                (
+                    new_cap,
+                    json.dumps(cleaned_scopes),
+                    new_ttl,
+                    new_session_cap,
+                    1 if new_allow_tainted else 0,
+                ),
             )
             conn.execute("COMMIT")
         except Exception:
@@ -560,7 +629,9 @@ def update_policy(
     diff_detail = (
         f"cap: ${old_cap:.2f} -> ${new_cap:.2f} | "
         f"scopes: {','.join(cleaned_scopes)} | "
-        f"max_ttl: {old_ttl}s -> {new_ttl}s"
+        f"max_ttl: {old_ttl}s -> {new_ttl}s | "
+        f"session_cap: ${old_session_cap:.2f} -> ${new_session_cap:.2f} | "
+        f"allow_tainted: {old_allow_tainted} -> {new_allow_tainted}"
     )
     log_event(
         agent="admin-control-plane",
@@ -575,6 +646,8 @@ def update_policy(
             "max_spend_usd": new_cap,
             "allowed_scopes": cleaned_scopes,
             "max_ttl_sec": new_ttl,
+            "session_max_usd": new_session_cap,
+            "allow_tainted": new_allow_tainted,
         },
         "vault_frozen": vault_frozen,
         "diff": diff_detail,
@@ -631,74 +704,54 @@ def toggle_vault_freeze(
 # ---------------------------------------------------------------------------
 # Ephemeral Token Mint & Execute Endpoints
 # ---------------------------------------------------------------------------
-@app.post("/v1/mint")
-def mint_ephemeral_token(req: MintRequest) -> Dict[str, Any]:
-    """Enforce freeze & policy guardrails, then persist a single-use token."""
-    policy_state = load_policy_state()
+def _is_high_privilege_scope(scope: str) -> bool:
+    normalized = scope.strip().lower()
+    parts = normalized.split(":")
+    if normalized.startswith(("stripe:", "payment:")):
+        return True
+    return any(
+        part in {"write", "delete", "refund", "capture", "transfer", "admin"}
+        for part in parts[1:]
+    )
 
-    if policy_state["vault_frozen"]:
-        log_event(
-            agent=req.agent,
-            scope=req.scope,
-            status="BLOCKED_VAULT_FROZEN",
-            detail="Vault is in EMERGENCY FREEZE — minting halted",
-        )
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "error": "BLOCKED_VAULT_FROZEN",
-                "message": "Vault is in EMERGENCY FREEZE — all agent minting and execution halted",
-            },
-        )
 
-    if req.scope not in policy_state["allowed_scopes"]:
-        log_event(
-            agent=req.agent,
-            scope=req.scope,
-            status="DENIED_SCOPE",
-            detail=f"Scope '{req.scope}' is not in policy whitelist",
-        )
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "error": "DENIED_SCOPE",
-                "message": f"Scope '{req.scope}' is not permitted by active policy.",
-                "allowed_scopes": policy_state["allowed_scopes"],
-            },
-        )
-
-    if req.amount > policy_state["max_spend_usd"]:
-        log_event(
-            agent=req.agent,
-            scope=req.scope,
-            status="DENIED_CAP",
-            detail=f"Requested ${req.amount:,.2f} exceeds ${policy_state['max_spend_usd']:,.2f} transaction cap",
-        )
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "error": "DENIED_CAP",
-                "message": f"Amount ${req.amount:,.2f} exceeds policy cap of ${policy_state['max_spend_usd']:,.2f}.",
-                "max_spend_usd": policy_state["max_spend_usd"],
-            },
-        )
-
-    effective_ttl = min(req.ttl, int(policy_state["max_ttl_sec"]))
-    token = f"eph_{secrets.token_hex(16)}"
-    now = time.time()
-    exp = now + effective_ttl
-    rounded_amount = round(req.amount, 2)
-
+@app.post("/v1/record-read")
+def record_read(req: RecordReadRequest) -> Dict[str, Any]:
+    """Hash an agent input into its rolling provenance context and audit it."""
+    payload_hash = hashlib.sha256(req.content.encode("utf-8")).hexdigest()
     with _db_lock:
         conn = _get_conn()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT context_hash, tainted FROM agent_sessions WHERE agent = ?",
+                (req.agent_id,),
+            ).fetchone()
+            previous_hash = row["context_hash"] if row is not None else GENESIS_HASH
+            was_tainted = bool(row["tainted"]) if row is not None else False
+            context_hash = hashlib.sha256(
+                f"{previous_hash}{payload_hash}".encode("utf-8")
+            ).hexdigest()
+            tainted = was_tainted or req.trust_level == "untrusted"
             conn.execute(
                 """
-                INSERT INTO tokens (token, agent, scope, amount, exp, used, created_at)
-                VALUES (?, ?, ?, ?, ?, 0, ?)
+                INSERT INTO agent_sessions (agent, context_hash, tainted, session_spend_usd)
+                VALUES (?, ?, ?, 0.0)
+                ON CONFLICT(agent) DO UPDATE SET
+                    context_hash = excluded.context_hash,
+                    tainted = excluded.tainted
                 """,
-                (token, req.agent, req.scope, rounded_amount, exp, now),
+                (req.agent_id, context_hash, 1 if tainted else 0),
+            )
+            _append_audit_event(
+                conn,
+                req.agent_id,
+                "context:read",
+                "READ_INGESTED",
+                (
+                    f"source_uri={req.source_uri} | trust_level={req.trust_level} | "
+                    f"payload_hash={payload_hash} | context_hash={context_hash} | tainted={tainted}"
+                ),
             )
             conn.execute("COMMIT")
         except Exception:
@@ -706,16 +759,165 @@ def mint_ephemeral_token(req: MintRequest) -> Dict[str, Any]:
                 conn.execute("ROLLBACK")
             raise
 
-    log_event(
-        agent=req.agent,
-        scope=req.scope,
-        status="MINTED",
-        detail=f"Single-use token minted for ${rounded_amount:,.2f} (TTL {effective_ttl}s)",
-    )
+    return {
+        "payload_hash": payload_hash,
+        "context_hash": context_hash,
+        "tainted": tainted,
+    }
+
+
+@app.post("/v1/mint")
+def mint_ephemeral_token(req: MintRequest) -> Dict[str, Any]:
+    """Enforce session provenance and spend policy, then atomically reserve a token."""
+    rounded_amount = round(req.amount, 2)
+    token = f"eph_{secrets.token_hex(16)}"
+    now = time.time()
+    denial: Optional[Tuple[int, Dict[str, Any], str]] = None
+    effective_ttl = 0
+    context_hash = GENESIS_HASH
+    tainted = False
+    new_session_spend = 0.0
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            policy_row = conn.execute(
+                """
+                SELECT max_spend_usd, allowed_scopes, max_ttl_sec, vault_frozen,
+                       session_max_usd, allow_tainted
+                FROM policy_config WHERE id = 1
+                """
+            ).fetchone()
+            policy = {
+                "max_spend_usd": float(policy_row["max_spend_usd"]),
+                "allowed_scopes": json.loads(policy_row["allowed_scopes"]),
+                "max_ttl_sec": int(policy_row["max_ttl_sec"]),
+                "vault_frozen": bool(policy_row["vault_frozen"]),
+                "session_max_usd": float(policy_row["session_max_usd"]),
+                "allow_tainted": bool(policy_row["allow_tainted"]),
+            }
+            session_row = conn.execute(
+                "SELECT context_hash, tainted, session_spend_usd FROM agent_sessions WHERE agent = ?",
+                (req.agent,),
+            ).fetchone()
+            if session_row is not None:
+                context_hash = str(session_row["context_hash"])
+                tainted = bool(session_row["tainted"])
+                current_session_spend = float(session_row["session_spend_usd"])
+            else:
+                current_session_spend = 0.0
+
+            if policy["vault_frozen"]:
+                denial = (
+                    503,
+                    {
+                        "error": "BLOCKED_VAULT_FROZEN",
+                        "message": "Vault is in EMERGENCY FREEZE — all agent minting and execution halted",
+                    },
+                    "BLOCKED_VAULT_FROZEN",
+                )
+            elif req.scope not in policy["allowed_scopes"]:
+                denial = (
+                    403,
+                    {
+                        "error": "DENIED_SCOPE",
+                        "message": f"Scope '{req.scope}' is not permitted by active policy.",
+                        "allowed_scopes": policy["allowed_scopes"],
+                    },
+                    "DENIED_SCOPE",
+                )
+            elif req.amount > policy["max_spend_usd"]:
+                denial = (
+                    403,
+                    {
+                        "error": "DENIED_CAP",
+                        "message": f"Amount ${req.amount:,.2f} exceeds policy cap of ${policy['max_spend_usd']:,.2f}.",
+                        "max_spend_usd": policy["max_spend_usd"],
+                    },
+                    "DENIED_CAP",
+                )
+            elif tainted and _is_high_privilege_scope(req.scope) and not (
+                req.allow_tainted or policy["allow_tainted"]
+            ):
+                denial = (
+                    403,
+                    {
+                        "error": "BLOCKED_UNTRUSTED_TAINT",
+                        "message": f"High-privilege scope '{req.scope}' is blocked after an untrusted read.",
+                        "context_hash": context_hash,
+                    },
+                    "BLOCKED_UNTRUSTED_TAINT",
+                )
+            elif current_session_spend + rounded_amount > policy["session_max_usd"] + 1e-9:
+                denial = (
+                    403,
+                    {
+                        "error": "BLOCKED_SESSION_BUDGET_EXCEEDED",
+                        "message": (
+                            f"Session spend ${current_session_spend:,.2f} + requested "
+                            f"${rounded_amount:,.2f} exceeds session cap "
+                            f"${policy['session_max_usd']:,.2f}."
+                        ),
+                        "session_spend_usd": round(current_session_spend, 2),
+                        "requested_usd": rounded_amount,
+                        "session_max_usd": policy["session_max_usd"],
+                    },
+                    "BLOCKED_SESSION_BUDGET_EXCEEDED",
+                )
+
+            if denial:
+                code = denial[2]
+                audit_detail = (
+                    f"{denial[1].get('message', code)} | context_hash={context_hash} | "
+                    f"tainted={tainted} | session_spend_usd={current_session_spend:.2f}"
+                )
+                _append_audit_event(conn, req.agent, req.scope, code, audit_detail)
+            else:
+                effective_ttl = min(req.ttl, int(policy["max_ttl_sec"]))
+                exp = now + effective_ttl
+                new_session_spend = round(current_session_spend + rounded_amount, 2)
+                conn.execute(
+                    """
+                    INSERT INTO agent_sessions (agent, context_hash, tainted, session_spend_usd)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(agent) DO UPDATE SET session_spend_usd = excluded.session_spend_usd
+                    """,
+                    (req.agent, context_hash, 1 if tainted else 0, new_session_spend),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO tokens
+                        (token, agent, scope, amount, exp, used, created_at, context_hash, tainted)
+                    VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)
+                    """,
+                    (token, req.agent, req.scope, rounded_amount, exp, now, context_hash, 1 if tainted else 0),
+                )
+                _append_audit_event(
+                    conn,
+                    req.agent,
+                    req.scope,
+                    "MINTED",
+                    (
+                        f"Single-use token minted for ${rounded_amount:,.2f} (TTL {effective_ttl}s) | "
+                        f"context_hash={context_hash} | tainted={tainted} | "
+                        f"session_spend_usd={new_session_spend:.2f}/{policy['session_max_usd']:.2f}"
+                    ),
+                )
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+
+    if denial:
+        raise HTTPException(status_code=denial[0], detail=denial[1])
 
     return {
         "ephemeral_token": token,
         "expires_in": effective_ttl,
+        "context_hash": context_hash,
+        "tainted": tainted,
+        "session_spend_usd": new_session_spend,
     }
 
 
@@ -993,6 +1195,8 @@ def get_audit_logs() -> Dict[str, Any]:
             "max_spend_usd": policy_state["max_spend_usd"],
             "allowed_scopes": policy_state["allowed_scopes"],
             "max_ttl_sec": policy_state["max_ttl_sec"],
+            "session_max_usd": policy_state["session_max_usd"],
+            "allow_tainted": policy_state["allow_tainted"],
         },
         "vault_frozen": policy_state["vault_frozen"],
         "vault_status": "EMERGENCY_FREEZE" if policy_state["vault_frozen"] else "SEALED",

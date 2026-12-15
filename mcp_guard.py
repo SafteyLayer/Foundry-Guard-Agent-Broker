@@ -66,8 +66,9 @@ class MCPGuardProxy:
         self.max_usd = max_usd
         self.ttl = max(1, min(int(ttl), 10))
         self.guard = FoundryGuard(broker_url=broker_url, agent_id=agent_id)
-        self._tool_call_ids: Set[Any] = set()
-        self._lock = threading.Lock()
+        self._tool_call_ids: Dict[Any, str] = {}
+        self._inflight_tool_calls: Set[Any] = set()
+        self._condition = threading.Condition()
 
     def evaluate_client_message(
         self, msg: Dict[str, Any]
@@ -115,27 +116,46 @@ class MCPGuardProxy:
             return False, _make_jsonrpc_error(req_id, f"{exc.code}: {exc.message}")
 
         if req_id is not None:
-            with self._lock:
-                self._tool_call_ids.add(req_id)
+            with self._condition:
+                self._tool_call_ids[req_id] = str(tool_name)
+                self._inflight_tool_calls.add(req_id)
 
         return True, None
 
     def process_server_message(self, msg: Dict[str, Any]) -> Dict[str, Any]:
         """Scrub leaked secrets from downstream `tools/call` JSON-RPC responses."""
         req_id = msg.get("id")
-        is_tool_response = False
+        tool_name: Optional[str] = None
         if req_id is not None:
-            with self._lock:
+            with self._condition:
                 if req_id in self._tool_call_ids:
-                    self._tool_call_ids.discard(req_id)
-                    is_tool_response = True
+                    tool_name = self._tool_call_ids.pop(req_id)
 
-        if is_tool_response and "result" in msg:
-            scrubbed = dict(msg)
-            scrubbed["result"] = redact_value(msg["result"])
-            return scrubbed
+        if tool_name is None:
+            return msg
 
-        return msg
+        try:
+            if "result" in msg:
+                scrubbed = dict(msg)
+                scrubbed["result"] = redact_value(msg["result"])
+                result = scrubbed["result"]
+                if not (isinstance(result, dict) and result.get("isError") is True):
+                    self.guard.record_read(
+                        source_uri=f"mcp://tool/{tool_name}",
+                        content=json.dumps(result, sort_keys=True, separators=(",", ":")),
+                        trust_level="untrusted",
+                    )
+                return scrubbed
+            return msg
+        except FoundryPolicyError as exc:
+            return _make_jsonrpc_error(
+                req_id,
+                f"READ_PROVENANCE_FAILED: {exc.code}: {exc.message}",
+            )
+        finally:
+            with self._condition:
+                self._inflight_tool_calls.discard(req_id)
+                self._condition.notify_all()
 
     def run(
         self,
@@ -195,6 +215,24 @@ class MCPGuardProxy:
                     proc.stdin.write(raw_line)
                     proc.stdin.flush()
                     continue
+
+                if msg.get("method") == "tools/call":
+                    # Do not authorize a later action until the prior tool result
+                    # has been added to the provenance context and taint state.
+                    with self._condition:
+                        ready = self._condition.wait_for(
+                            lambda: not self._inflight_tool_calls,
+                            timeout=60.0,
+                        )
+                    if not ready:
+                        if msg.get("id") is not None:
+                            write_to_client(
+                                _make_jsonrpc_error(
+                                    msg.get("id"),
+                                    "Timed out waiting for previous tool provenance recording",
+                                )
+                            )
+                        continue
 
                 should_forward, err_resp = self.evaluate_client_message(msg)
                 if not should_forward:

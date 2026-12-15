@@ -159,7 +159,13 @@ class FoundryGuard:
                 message=f"Could not reach Foundry-Guard broker at {self.broker_url}: {exc.reason}",
             ) from exc
 
-    def mint(self, scope: str, amount: float = 0.0, ttl: int = 10) -> Dict[str, Any]:
+    def mint(
+        self,
+        scope: str,
+        amount: float = 0.0,
+        ttl: int = 10,
+        allow_tainted: bool = False,
+    ) -> Dict[str, Any]:
         """Request a short-lived, single-use ephemeral token from POST /v1/mint."""
         return self._post_json(
             "/v1/mint",
@@ -168,6 +174,26 @@ class FoundryGuard:
                 "scope": scope,
                 "amount": float(amount),
                 "ttl": int(ttl),
+                "allow_tainted": bool(allow_tainted),
+            },
+        )
+
+    def record_read(
+        self,
+        source_uri: str,
+        content: str,
+        trust_level: str = "untrusted",
+    ) -> Dict[str, Any]:
+        """Add a read result to the agent's rolling provenance context."""
+        if trust_level not in ("trusted", "untrusted"):
+            raise ValueError("trust_level must be 'trusted' or 'untrusted'")
+        return self._post_json(
+            "/v1/record-read",
+            {
+                "agent_id": self.agent_id,
+                "source_uri": source_uri,
+                "content": content,
+                "trust_level": trust_level,
             },
         )
 

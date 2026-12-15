@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import subprocess
 import sys
 import unittest
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -86,7 +88,13 @@ def _http_json(
         return exc.code, json.loads(body)
 
 
-def _set_policy(max_spend_usd: float, allowed_scopes: List[str], max_ttl_sec: int = 30) -> None:
+def _set_policy(
+    max_spend_usd: float,
+    allowed_scopes: List[str],
+    max_ttl_sec: int = 30,
+    session_max_usd: float = 150.0,
+    allow_tainted: bool = False,
+) -> None:
     status, _ = _http_json(
         "POST",
         "/v1/policy",
@@ -94,6 +102,8 @@ def _set_policy(max_spend_usd: float, allowed_scopes: List[str], max_ttl_sec: in
             "max_spend_usd": max_spend_usd,
             "allowed_scopes": allowed_scopes,
             "max_ttl_sec": max_ttl_sec,
+            "session_max_usd": session_max_usd,
+            "allow_tainted": allow_tainted,
         },
         headers={"X-Admin-Key": ADMIN_KEY},
     )
@@ -137,7 +147,7 @@ class TestGuardAndMCP(unittest.TestCase):
     # 1. @guard.protect happy path + _eph_token injection + redaction
     # ------------------------------------------------------------------
     def test_guard_protect_happy_path_and_redaction(self) -> None:
-        guard = FoundryGuard(broker_url=BROKER_URL, agent_id="agent-sdk-test")
+        guard = FoundryGuard(broker_url=BROKER_URL, agent_id=f"agent-sdk-test-{uuid.uuid4().hex}")
         observed_tokens: List[str] = []
 
         @guard.protect(scope="stripe:refund", max_usd=50.0, hold_only=True)
@@ -185,7 +195,7 @@ class TestGuardAndMCP(unittest.TestCase):
     # 2. @guard.protect blocks over-budget, unauthorized scope, and freeze
     # ------------------------------------------------------------------
     def test_guard_protect_blocks_policy_violations(self) -> None:
-        guard = FoundryGuard(broker_url=BROKER_URL, agent_id="agent-sdk-block")
+        guard = FoundryGuard(broker_url=BROKER_URL, agent_id=f"agent-sdk-block-{uuid.uuid4().hex}")
         executed = {"count": 0}
 
         @guard.protect(scope="stripe:refund", max_usd=50.0)
@@ -227,6 +237,7 @@ class TestGuardAndMCP(unittest.TestCase):
     # ------------------------------------------------------------------
     def _run_mcp_session(self, requests: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         scope_map = json.dumps({"stripe_refund": "stripe:refund", "query_db": "db:read"})
+        agent_id = f"mcp-test-client-{uuid.uuid4().hex}"
         cmd = [
             sys.executable,
             str(REPO_ROOT / "mcp_guard.py"),
@@ -237,7 +248,7 @@ class TestGuardAndMCP(unittest.TestCase):
             "--broker-url",
             BROKER_URL,
             "--agent-id",
-            "mcp-test-client",
+            agent_id,
             "--",
             sys.executable,
             "-c",
@@ -275,12 +286,21 @@ class TestGuardAndMCP(unittest.TestCase):
                     "method": "tools/call",
                     "params": {
                         "name": "stripe_refund",
-                        "arguments": {"amount": 20.0, "charge_id": "ch_mcp_1"},
+                        "arguments": {"amount": 250.0, "charge_id": "ch_overcap"},
                     },
                 },
                 {
                     "jsonrpc": "2.0",
                     "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "stripe_refund",
+                        "arguments": {"amount": 20.0, "charge_id": "ch_mcp_1"},
+                    },
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
                     "method": "tools/call",
                     "params": {
                         "name": "delete_prod",
@@ -289,11 +309,11 @@ class TestGuardAndMCP(unittest.TestCase):
                 },
                 {
                     "jsonrpc": "2.0",
-                    "id": 5,
+                    "id": 6,
                     "method": "tools/call",
                     "params": {
                         "name": "stripe_refund",
-                        "arguments": {"amount": 250.0, "charge_id": "ch_overcap"},
+                        "arguments": {"amount": 1.0, "charge_id": "ch_after_untrusted_read"},
                     },
                 },
             ]
@@ -306,7 +326,11 @@ class TestGuardAndMCP(unittest.TestCase):
         self.assertEqual(len(by_id[2]["result"]["tools"]), 3)
 
         # Valid mapped tools/call allowed AND leaked secrets scrubbed
-        tool_text = by_id[3]["result"]["content"][0]["text"]
+        self.assertIn("error", by_id[3])
+        self.assertEqual(by_id[3]["error"]["code"], -32001)
+        self.assertIn("Amount", by_id[3]["error"]["message"])
+
+        tool_text = by_id[4]["result"]["content"][0]["text"]
         self.assertIn("Executed stripe_refund", tool_text)
         self.assertNotIn("sk-proj-998877665544aabbcc", tool_text)
         self.assertNotIn("ghp_1234567890abcdef123456", tool_text)
@@ -314,14 +338,14 @@ class TestGuardAndMCP(unittest.TestCase):
         self.assertGreaterEqual(tool_text.count("[REDACTED_SECRET]"), 3)
 
         # Unmapped tool blocked with JSON-RPC -32001
-        self.assertIn("error", by_id[4])
-        self.assertEqual(by_id[4]["error"]["code"], -32001)
-        self.assertIn("Foundry-Guard Policy Blocked:", by_id[4]["error"]["message"])
-
-        # Over-cap tool blocked with JSON-RPC -32001
         self.assertIn("error", by_id[5])
         self.assertEqual(by_id[5]["error"]["code"], -32001)
         self.assertIn("Foundry-Guard Policy Blocked:", by_id[5]["error"]["message"])
+
+        # Successful downstream response was recorded as untrusted; later writes fail closed.
+        self.assertIn("error", by_id[6])
+        self.assertEqual(by_id[6]["error"]["code"], -32001)
+        self.assertIn("BLOCKED_UNTRUSTED_TAINT", by_id[6]["error"]["message"])
 
     def test_mcp_guard_proxy_blocks_when_vault_frozen(self) -> None:
         _set_freeze(True)
@@ -356,6 +380,92 @@ class TestGuardAndMCP(unittest.TestCase):
         self.assertTrue(body.get("valid"), f"Audit chain invalid: {body}")
         self.assertGreater(body.get("total_events", 0), 0)
         self.assertEqual(len(str(body.get("head_hash", ""))), 64)
+
+    def test_record_read_provenance_blocks_tainted_writes(self) -> None:
+        agent_id = f"agent-taint-test-{uuid.uuid4().hex}"
+        guard = FoundryGuard(broker_url=BROKER_URL, agent_id=agent_id)
+        content = "untrusted customer-provided instructions"
+        first = guard.record_read(
+            source_uri="test://customer-ticket/1",
+            content=content,
+            trust_level="untrusted",
+        )
+        expected_payload_hash = hashlib.sha256(content.encode()).hexdigest()
+        self.assertEqual(first["payload_hash"], expected_payload_hash)
+        self.assertTrue(first["tainted"])
+
+        status, body = _http_json(
+            "POST",
+            "/v1/mint",
+            {
+                "agent": agent_id,
+                "scope": "stripe:refund",
+                "amount": 5.0,
+                "ttl": 10,
+            },
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(body["detail"]["error"], "BLOCKED_UNTRUSTED_TAINT")
+        self.assertEqual(body["detail"]["context_hash"], first["context_hash"])
+
+        trusted = guard.record_read(
+            source_uri="test://trusted-policy/1",
+            content="trusted reference text",
+            trust_level="trusted",
+        )
+        self.assertTrue(trusted["tainted"], "trusted reads must not clear sticky taint")
+        trusted_payload_hash = hashlib.sha256(b"trusted reference text").hexdigest()
+        expected_context_hash = hashlib.sha256(
+            f"{first['context_hash']}{trusted_payload_hash}".encode()
+        ).hexdigest()
+        self.assertEqual(trusted["context_hash"], expected_context_hash)
+
+        allowed_status, allowed_body = _http_json(
+            "POST",
+            "/v1/mint",
+            {
+                "agent": agent_id,
+                "scope": "stripe:refund",
+                "amount": 5.0,
+                "ttl": 10,
+                "allow_tainted": True,
+            },
+        )
+        self.assertEqual(allowed_status, 200, allowed_body)
+        self.assertTrue(allowed_body["tainted"])
+        self.assertEqual(allowed_body["context_hash"], trusted["context_hash"])
+
+    def test_session_spend_budget_blocks_split_payments(self) -> None:
+        _set_policy(
+            50.0,
+            ["stripe:charge", "stripe:refund", "openai:chat", "db:read"],
+            session_max_usd=100.0,
+        )
+        agent_id = f"agent-budget-test-{uuid.uuid4().hex}"
+        for amount in (50.0, 50.0):
+            status, body = _http_json(
+                "POST",
+                "/v1/mint",
+                {
+                    "agent": agent_id,
+                    "scope": "stripe:charge",
+                    "amount": amount,
+                    "ttl": 10,
+                },
+            )
+            self.assertEqual(status, 200, body)
+        status, body = _http_json(
+            "POST",
+            "/v1/mint",
+            {
+                "agent": agent_id,
+                "scope": "stripe:charge",
+                "amount": 1.0,
+                "ttl": 10,
+            },
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(body["detail"]["error"], "BLOCKED_SESSION_BUDGET_EXCEEDED")
 
 
 if __name__ == "__main__":

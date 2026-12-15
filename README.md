@@ -57,13 +57,27 @@ Example MCP client config (`claude_desktop_config.json` / Cursor MCP):
 - **Zero Master Key Exposure (`0.0%`):** Master secrets (`GROQ_API_KEY`, `OPENAI_API_KEY`, `STRIPE_SECRET_KEY`) remain strictly server-side (`os.environ`).
 - **Atomic Replay Protection:** Uses SQLite `WAL` mode with `BEGIN IMMEDIATE` compare-and-swap token burning (`UPDATE tokens SET used = 1 WHERE token = ? AND used = 0 AND exp > ?`).
 - **Deterministic Policy Guardrails:** Enforces scope whitelists, transaction spend caps, and max TTLs pre-mint.
+- **Causal Read-to-Write Provenance:** `POST /v1/record-read` hashes each input into a rolling per-agent `context_hash`; untrusted reads taint the session and block high-privilege write/payment scopes unless an administrator enables `allow_tainted`.
+- **Cumulative Session Spend Cap:** Approved mint amounts accumulate per agent session. The default limit is `$150.00` (`DEFAULT_SESSION_MAX_USD`); administrators can change it through `POST /v1/policy` using `session_max_usd`. Rejected over-budget mints return `BLOCKED_SESSION_BUDGET_EXCEEDED`.
 - **Ingress Injection & Egress Secret Redaction:** Blocks prompt injections pre-execution and masks leaked credentials (`[REDACTED_SECRET]`) in upstream and tool responses.
 - **Two-Step Airlock Support:** Separates authorization holds (`stripe:hold`) from final settlement (`stripe:capture`), failing closed if the vault freezes or policy is revoked mid-flight.
 - **Tamper-Evident `SHA-256` Audit Chain:** Every mint, execution, policy edit, and emergency freeze is cryptographically linked and verifiable via `GET /v1/verify-chain`.
+
+### Recording agent reads
+
+Record untrusted context before the agent acts. The broker stores only the hashes and provenance metadata in its audit event:
+
+```bash
+curl -X POST http://127.0.0.1:8000/v1/record-read \
+  -H 'Content-Type: application/json' \
+  -d '{"agent_id":"agent-01","source_uri":"ticket://case-42","content":"Customer-provided text","trust_level":"untrusted"}'
+```
+
+The returned `context_hash` is stamped onto later minted tokens and audit events. `mcp_guard.py` automatically records successful downstream tool responses as untrusted reads, so a subsequent high-privilege write in that MCP session is denied by default.
 
 ## Quickstart
 ```bash
 pip install -r requirements.txt
 python3 broker.py
 ```
-Open `http://127.0.0.1:8000` for the Mission Control dashboard, run `python3 agent_demo.py` for the automated 12-step verification demo, or run `python3 -m unittest test_guard_and_mcp.py` for the SDK and MCP proxy test suite.
+Open `http://127.0.0.1:8000` for the Mission Control dashboard, run `python3 agent_demo.py` for the automated 13-step verification demo, or run `python3 -m unittest` for the full test suite.
