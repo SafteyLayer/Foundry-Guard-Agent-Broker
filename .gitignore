@@ -13,6 +13,10 @@ __pycache__/
 .venv/
 venv/
 
+# Node dependencies and Vite caches
+node_modules/
+.vite/
+
 # OS & editor files
 .DS_Store
 .replit
