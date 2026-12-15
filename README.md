@@ -2,7 +2,53 @@
 
 **Zero-Trust Ephemeral Key & Policy Broker for Autonomous AI Agents.**
 
-Foundry-Guard sits between AI agents and external APIs—minting single-use, time-locked (`TTL`) ephemeral tokens, enforcing dollar and scope guardrails, scrubbing leaked secrets from upstream LLM responses, and logging every action to a tamper-evident `SHA-256` hash-chained SQLite ledger.
+Foundry-Guard sits between AI agents and external APIs—minting single-use, time-locked (`TTL`) ephemeral tokens, enforcing dollar and scope guardrails, scrubbing leaked secrets from upstream responses, and logging every action to a tamper-evident `SHA-256` hash-chained SQLite ledger.
+
+## 1-Line Python SDK (`@guard.protect`)
+
+Wrap any Python agent tool in one line with zero external dependencies (`urllib` standard library only):
+
+```python
+from guard import FoundryGuard
+
+guard = FoundryGuard(broker_url="http://127.0.0.1:8000", agent_id="agent-01")
+
+@guard.protect(scope="stripe:refund", max_usd=50.0, hold_only=True)
+def issue_refund(amount: float, charge_id: str, _eph_token: str = None):
+    return {"status": "held", "amount": amount, "token_used": _eph_token}
+```
+
+`@guard.protect` automatically extracts `amount`/`usd`/`cost`, enforces `max_usd`, mints a short-lived (`<=10s`) `eph_` token, atomically burns it via SQLite `BEGIN IMMEDIATE` CAS before running the tool, injects `_eph_token` only if accepted in the function signature, and scrubs leaked secrets (`sk-...`, `gsk_...`, `ghp_...`, `eph_...`, `Bearer ...`) from the return value.
+
+## Drop-In MCP Server Proxy (`mcp_guard.py`)
+
+Intercept every Model Context Protocol `tools/call` JSON-RPC 2.0 request between Claude Desktop, Cursor, or any MCP host and any downstream MCP server with default-deny scope mapping and egress secret redaction:
+
+```bash
+python3 mcp_guard.py \
+  --scope-map '{"stripe_refund": "stripe:refund", "query_db": "db:read"}' \
+  --max-usd 50 \
+  -- python3 your_mcp_server.py
+```
+
+Example MCP client config (`claude_desktop_config.json` / Cursor MCP):
+
+```json
+{
+  "mcpServers": {
+    "foundry-guarded-tools": {
+      "command": "python3",
+      "args": [
+        "mcp_guard.py",
+        "--scope-map", "{\"stripe_refund\": \"stripe:refund\", \"query_db\": \"db:read\"}",
+        "--max-usd", "50",
+        "--",
+        "python3", "your_mcp_server.py"
+      ]
+    }
+  }
+}
+```
 
 <img width="1439" height="814" alt="Screenshot 2026-12-11 at 12 12 27 PM" src="https://github.com/user-attachments/assets/f60dcc89-f7b2-4fd6-982c-7f7049816c6d" />
 
@@ -11,7 +57,8 @@ Foundry-Guard sits between AI agents and external APIs—minting single-use, tim
 - **Zero Master Key Exposure (`0.0%`):** Master secrets (`GROQ_API_KEY`, `OPENAI_API_KEY`, `STRIPE_SECRET_KEY`) remain strictly server-side (`os.environ`).
 - **Atomic Replay Protection:** Uses SQLite `WAL` mode with `BEGIN IMMEDIATE` compare-and-swap token burning (`UPDATE tokens SET used = 1 WHERE token = ? AND used = 0 AND exp > ?`).
 - **Deterministic Policy Guardrails:** Enforces scope whitelists, transaction spend caps, and max TTLs pre-mint.
-- **Ingress Injection & Egress Secret Redaction:** Blocks prompt injections pre-execution and masks leaked credentials (`[REDACTED_SECRET]`) in upstream responses.
+- **Ingress Injection & Egress Secret Redaction:** Blocks prompt injections pre-execution and masks leaked credentials (`[REDACTED_SECRET]`) in upstream and tool responses.
+- **Two-Step Airlock Support:** Separates authorization holds (`stripe:hold`) from final settlement (`stripe:capture`), failing closed if the vault freezes or policy is revoked mid-flight.
 - **Tamper-Evident `SHA-256` Audit Chain:** Every mint, execution, policy edit, and emergency freeze is cryptographically linked and verifiable via `GET /v1/verify-chain`.
 
 ## Quickstart
@@ -19,4 +66,4 @@ Foundry-Guard sits between AI agents and external APIs—minting single-use, tim
 pip install -r requirements.txt
 python3 broker.py
 ```
-Open `http://127.0.0.1:8000` for the Mission Control dashboard, or run `python3 agent_demo.py` in a second terminal to execute the automated verification suite.
+Open `http://127.0.0.1:8000` for the Mission Control dashboard, run `python3 agent_demo.py` for the automated 12-step verification demo, or run `python3 -m unittest test_guard_and_mcp.py` for the SDK and MCP proxy test suite.

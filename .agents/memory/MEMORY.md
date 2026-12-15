@@ -1,0 +1,1 @@
+- [SQLite WAL shared connection](sqlite-wal-locking.md) — reuse one RLock-guarded SQLite WAL connection in broker.py; per-request sqlite3.connect() stalls under concurrent polling.

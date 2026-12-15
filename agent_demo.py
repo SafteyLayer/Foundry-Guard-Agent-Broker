@@ -492,9 +492,104 @@ def main() -> int:
             all_passed = False
 
     # ------------------------------------------------------------------
-    # STEP 11: Cryptographic SHA-256 Audit Chain Verification
+    # STEP 11: Two-Step Airlock (Hold -> Mid-Flight Freeze/Revocation -> Capture Fails Closed)
     # ------------------------------------------------------------------
-    print_header("STEP 11: Verify Tamper-Evident SHA-256 Audit Chain")
+    print_header("STEP 11: Two-Step Airlock (stripe:hold -> Freeze/Revoke -> stripe:capture Fails Closed)")
+    airlock_pol_status, _ = post_json(
+        "/v1/policy",
+        {
+            "max_spend_usd": 50.0,
+            "allowed_scopes": [
+                "stripe:charge",
+                "stripe:hold",
+                "stripe:capture",
+                "openai:chat",
+                "db:read",
+            ],
+            "max_ttl_sec": 30,
+        },
+        admin_headers,
+    )
+    hold_mint_status, hold_mint_body = post_json(
+        "/v1/mint",
+        {
+            "agent": "agent-airlock-01",
+            "scope": "stripe:hold",
+            "amount": 45.0,
+            "ttl": 10,
+        },
+    )
+    hold_exec_status, hold_exec_body = (
+        post_json(
+            "/v1/execute",
+            {
+                "token": hold_mint_body["ephemeral_token"],
+                "payload": {"charge_id": "ch_airlock_4500", "capture": False, "amount": 45.0},
+            },
+        )
+        if hold_mint_status == 200
+        else (0, {})
+    )
+    print(f"Step A: stripe:hold ($45.00, capture=false) -> mint HTTP {hold_mint_status}, exec HTTP {hold_exec_status}")
+
+    # Step B: Mid-flight Emergency Vault Freeze halts stripe:capture settlement
+    post_json("/v1/freeze", {"frozen": True}, admin_headers)
+    capture_frozen_status, capture_frozen_body = post_json(
+        "/v1/mint",
+        {
+            "agent": "agent-airlock-01",
+            "scope": "stripe:capture",
+            "amount": 45.0,
+            "ttl": 10,
+        },
+    )
+    print(f"Step B1: stripe:capture during Emergency Freeze -> HTTP {capture_frozen_status}")
+    print(json.dumps(capture_frozen_body, indent=2))
+
+    # Unfreeze and revoke stripe:capture from allowed_scopes (restore baseline policy)
+    post_json("/v1/freeze", {"frozen": False}, admin_headers)
+    post_json(
+        "/v1/policy",
+        {
+            "max_spend_usd": 50.0,
+            "allowed_scopes": ["stripe:charge", "openai:chat", "db:read"],
+            "max_ttl_sec": 30,
+        },
+        admin_headers,
+    )
+    capture_revoked_status, capture_revoked_body = post_json(
+        "/v1/mint",
+        {
+            "agent": "agent-airlock-01",
+            "scope": "stripe:capture",
+            "amount": 45.0,
+            "ttl": 10,
+        },
+    )
+    print(f"Step B2: stripe:capture after scope revocation -> HTTP {capture_revoked_status}")
+    print(json.dumps(capture_revoked_body, indent=2))
+
+    if (
+        airlock_pol_status == 200
+        and hold_mint_status == 200
+        and hold_exec_status == 200
+        and hold_exec_body.get("status") == "success"
+        and capture_frozen_status == 503
+        and capture_frozen_body.get("detail", {}).get("error") == "BLOCKED_VAULT_FROZEN"
+        and capture_revoked_status == 403
+        and capture_revoked_body.get("detail", {}).get("error") == "DENIED_SCOPE"
+    ):
+        print(
+            f"{GREEN}[PASS] Two-Step Airlock verified: $45.00 hold succeeded; mid-flight freeze & policy revocation blocked capture closed.{RESET}"
+        )
+    else:
+        print(f"{RED}[FAIL] Two-Step Airlock check failed.{RESET}")
+        all_passed = False
+
+    # ------------------------------------------------------------------
+    # STEP 12: Cryptographic SHA-256 Audit Chain Verification
+    # ------------------------------------------------------------------
+    print_header("STEP 12: Verify Tamper-Evident SHA-256 Audit Chain")
     verify_status, verify_body = get_json("/v1/verify-chain")
     print(f"GET /v1/verify-chain -> HTTP {verify_status}")
     print(json.dumps(verify_body, indent=2))
@@ -515,7 +610,7 @@ def main() -> int:
 
     print_header("DEMO SUMMARY")
     if all_passed:
-        print(f"{GREEN}{BOLD}ALL 11 ZERO-TRUST, POLICY, FREEZE, OPENAI & INTEGRITY CHECKS PASSED!{RESET}")
+        print(f"{GREEN}{BOLD}ALL 12 ZERO-TRUST, POLICY, FREEZE, AIRLOCK, GROQ & INTEGRITY CHECKS PASSED!{RESET}")
         return 0
     print(f"{RED}{BOLD}ONE OR MORE CHECKS FAILED.{RESET}")
     return 1
