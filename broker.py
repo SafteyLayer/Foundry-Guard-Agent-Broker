@@ -69,6 +69,7 @@ SECRET_PATTERNS: List[re.Pattern[str]] = [
     re.compile(r"sk-[A-Za-z0-9_\-]{10,}"),
     re.compile(r"sk_(?:live|test)_[A-Za-z0-9_\-]+"),
     re.compile(r"eph_[a-f0-9]+", re.IGNORECASE),
+    re.compile(r"AKIA[0-9A-Z]{8,20}"),
 ]
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -710,7 +711,7 @@ def _is_high_privilege_scope(scope: str) -> bool:
     if normalized.startswith(("stripe:", "payment:")):
         return True
     return any(
-        part in {"write", "delete", "refund", "capture", "transfer", "admin"}
+        part in {"write", "delete", "refund", "capture", "transfer", "admin", "send", "post", "publish"}
         for part in parts[1:]
     )
 

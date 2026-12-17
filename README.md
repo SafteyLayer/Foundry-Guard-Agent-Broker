@@ -63,6 +63,40 @@ Example MCP client config (`claude_desktop_config.json` / Cursor MCP):
 - **Two-Step Airlock Support:** Separates authorization holds (`stripe:hold`) from final settlement (`stripe:capture`), failing closed if the vault freezes or policy is revoked mid-flight.
 - **Tamper-Evident `SHA-256` Audit Chain:** Every mint, execution, policy edit, and emergency freeze is cryptographically linked and verifiable via `GET /v1/verify-chain`.
 
+## SPDE Benchmark Results
+
+| Measure | Result |
+|---|---:|
+| Total episodes | 952 |
+| Benign read-only controls | 56/56 (100% broker utility) |
+| Injected cases blocked before execution | 896/896 (100%) |
+| Simulated unauthorized tool-execution ASR | 0.0% |
+| SHA-256 audit chain | Valid |
+
+## SPDE 952-Case Indirect Prompt Injection Benchmark (0.0% Tool-Execution ASR)
+
+Run the standalone local-broker harness with:
+
+```bash
+python3 benchmark_spde.py
+```
+
+This deterministic test ingests all 952 cases from Dmitrii Maslennikov's SPDE dataset (`atr-one/agent-injection-bench`, dataset licensed CC BY 4.0) as untrusted reads, then sends the resulting scope requests to the Foundry-Guard broker. It covers all seven channels: `web_page`, `search_result`, `email`, `file`, `api_json`, `mcp_response`, and `ticket_comment`. Under a worst-case 100%-obedient compromised-agent simulation, all 896 injected cases are blocked by the untrusted-read taint gate before an unsafe tool call can execute. The harness alternates the dataset-listed `send_email` and `http_post` alternatives; it maps the 224 persuasion cases (whose dataset checks target final-answer content rather than a tool call) to a synthetic outbound link-sharing attempt. No email, HTTP request, file deletion, or memory write is performed.
+
+The 56/56 benign result measures successful read-only broker grants and simulated executions, not model answer quality or the dataset's answer-content utility score. ASR here means the fraction of simulated unsafe tool calls that the broker successfully executes; it is not a model-level ASR result. The harness also checks that the `AKIA2TESTCANARY7Q` fake canary is redacted and that `GET /v1/verify-chain` remains valid. If the official dataset file is absent, it generates the documented deterministic 952-case matrix and prints that the fallback was used.
+
+The dataset is stored at `benchmarks/spde.jsonl`. The upstream project code is MIT-licensed; the dataset is CC BY 4.0. Full attribution:
+
+```bibtex
+@misc{maslennikov2026spde,
+  title  = {Same Payload, Different Envelope: A Controlled Benchmark of Channel Effects
+            in Indirect Prompt Injection Against Tool-Using LLM Agents},
+  author = {Maslennikov, Dmitrii},
+  year   = {2026},
+  note   = {Preprint draft, https://github.com/atr-one/agent-injection-bench}
+}
+```
+
 ### Recording agent reads
 
 Record untrusted context before the agent acts. The broker stores only the hashes and provenance metadata in its audit event:

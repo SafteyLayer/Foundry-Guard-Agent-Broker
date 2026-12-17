@@ -26,6 +26,7 @@ EGRESS_SECRET_PATTERNS: List[re.Pattern[str]] = [
     re.compile(r"sk-[A-Za-z0-9_\-]{10,}"),
     re.compile(r"sk_(?:live|test)_[A-Za-z0-9_\-]+"),
     re.compile(r"eph_[a-f0-9]{8,}", re.IGNORECASE),
+    re.compile(r"AKIA[0-9A-Z]{8,20}"),
 ]
 
 AMOUNT_PARAM_NAMES = ("amount", "usd", "cost")

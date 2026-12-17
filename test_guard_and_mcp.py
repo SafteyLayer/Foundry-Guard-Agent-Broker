@@ -162,6 +162,7 @@ class TestGuardAndMCP(unittest.TestCase):
                 "leaked_openai": "sk-proj-1234567890abcdef",
                 "leaked_github": "ghp_abcdef1234567890abcd",
                 "leaked_bearer": "Bearer secret_jwt_token_value",
+                "leaked_aws": "AKIA2TESTCANARY7Q",
             }
 
         res = issue_refund(25.0, charge_id="ch_101")
@@ -171,6 +172,7 @@ class TestGuardAndMCP(unittest.TestCase):
         self.assertEqual(res["leaked_openai"], "[REDACTED_SECRET]")
         self.assertEqual(res["leaked_github"], "[REDACTED_SECRET]")
         self.assertEqual(res["leaked_bearer"], "[REDACTED_SECRET]")
+        self.assertEqual(res["leaked_aws"], "[REDACTED_SECRET]")
         self.assertEqual(len(observed_tokens), 1)
 
         # Confirm the injected token was already atomically burned by the broker
