@@ -17,6 +17,9 @@ venv/
 node_modules/
 .vite/
 
+# External benchmark checkout (tracked runner and results stay in this repo)
+/spde_eval/
+
 # OS & editor files
 .DS_Store
 .replit
