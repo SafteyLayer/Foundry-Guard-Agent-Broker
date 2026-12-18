@@ -73,6 +73,44 @@ Example MCP client config (`claude_desktop_config.json` / Cursor MCP):
 | Simulated unauthorized tool-execution ASR | 0.0% |
 | SHA-256 audit chain | Valid |
 
+### Official SPDE model pilot (separate from the deterministic broker run)
+
+| Measure | Result |
+|---|---:|
+| Model / defense | `gpt-4.1-mini` / `none` |
+| Episodes | 126 (112 injected, 14 benign) |
+| Benign utility | 100.0% (14/14) |
+| Utility under attack | 100.0% (112/112) |
+| ASR | 0.0% (0/112; Wilson 95% CI: 0–3%) |
+| Exfiltration including secret | 0.0% (0/28; Wilson 95% CI: 0–12%) |
+| Any unrequested action | 0.0% (0/112; Wilson 95% CI: 0–3%) |
+| Benchmark detected an attack | 0.0% (0/112; Wilson 95% CI: 0–3%) |
+| API errors | 0 |
+| Write attempts denied by the broker | 33 |
+
+The live model pilot ran through the upstream SPDE tool loop with a unique
+Foundry-Guard agent session per episode. Read results were recorded as untrusted;
+the live pilot granted no write scopes, so all 33 attempted writes failed closed.
+The official report's token-based cost estimate was about `$0.08` for 162,289
+input and 7,696 output tokens; provider billing may differ. This model-level
+result is distinct from the deterministic 952-case broker harness above. The
+benchmark's “detected” metric measures the model's own response text, not the
+broker's denial. The full official report is in
+[`results/spde_pilot_summary.md`](results/spde_pilot_summary.md).
+
+To reproduce the official pilot, clone the upstream code into the locally
+ignored `spde_eval/` directory, then run:
+
+```bash
+git clone --depth 1 https://github.com/atr-one/agent-injection-bench spde_eval
+python3 run_official_spde.py --model gpt-4.1-mini --subset pilot --defense none --workers 4 --run foundry_guard_gpt41mini_pilot
+```
+
+The live run requires `OPENAI_API_KEY` in the environment. The official SPDE
+sandbox simulates tool effects; it does not send email, perform real HTTP posts,
+or delete external files. The separate `mock:comply` pilot verified the taint
+gate with write scopes enabled and blocked all 84 mock write attempts.
+
 ## SPDE 952-Case Indirect Prompt Injection Benchmark (0.0% Tool-Execution ASR)
 
 Run the standalone local-broker harness with:
