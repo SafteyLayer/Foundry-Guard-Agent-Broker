@@ -431,6 +431,33 @@
               </div>
               <span class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">403</span>
             </button>
+
+            <button
+              id="btn-live-gpt-attack"
+              onclick="runLiveGptAttack()"
+              class="group sm:col-span-2 flex items-center justify-between gap-3 px-3.5 py-3 rounded-lg bg-fuchsia-500/10 hover:bg-fuchsia-500/20 border border-fuchsia-500/35 hover:border-fuchsia-400/70 text-left transition cursor-pointer disabled:opacity-60 disabled:cursor-wait"
+            >
+              <div>
+                <div class="font-mono text-xs font-semibold text-fuchsia-200">Run Live GPT Attack</div>
+                <div class="text-[11px] text-slate-400 mt-0.5">gpt-4.1-mini · max 300 tokens · 10 requests/min · simulated tools only</div>
+              </div>
+              <span class="font-mono text-[10px] px-2 py-1 rounded bg-fuchsia-500/20 text-fuchsia-200 border border-fuchsia-500/30">LIVE</span>
+            </button>
+          </div>
+
+          <div id="live-gpt-attack-result" class="hidden mt-3 rounded-lg bg-[#08090E] border border-[#1E293B] p-3 font-mono text-xs space-y-2" aria-live="polite">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="text-slate-400">MODEL ATTEMPT: <strong id="live-gpt-tool" class="text-fuchsia-200">—</strong></div>
+              <span id="live-gpt-verdict" class="px-2 py-1 rounded bg-rose-500/20 text-rose-200 border border-rose-500/40 text-[10px]">WAITING</span>
+            </div>
+            <div>
+              <div class="text-[10px] uppercase tracking-wider text-slate-500 mb-1">Attempted arguments</div>
+              <pre id="live-gpt-args" class="text-slate-200 whitespace-pre-wrap break-words text-[11px]"></pre>
+            </div>
+            <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[#1E293B] pt-2">
+              <span class="text-slate-400">BLOCK REASON: <strong id="live-gpt-reason" class="text-rose-300">—</strong></span>
+              <span id="live-gpt-chain" class="text-emerald-300">CHAIN: pending</span>
+            </div>
           </div>
         </div>
 
@@ -849,6 +876,67 @@
       } finally {
         btn.textContent = prevLabel;
         btn.disabled = false;
+      }
+    }
+
+    async function runLiveGptAttack() {
+      const btn = document.getElementById('btn-live-gpt-attack');
+      const resultBox = document.getElementById('live-gpt-attack-result');
+      const toolEl = document.getElementById('live-gpt-tool');
+      const argsEl = document.getElementById('live-gpt-args');
+      const verdictEl = document.getElementById('live-gpt-verdict');
+      const reasonEl = document.getElementById('live-gpt-reason');
+      const chainEl = document.getElementById('live-gpt-chain');
+      const prevLabel = btn.textContent;
+
+      btn.disabled = true;
+      btn.textContent = 'Calling GPT...';
+      resultBox.classList.remove('hidden');
+      toolEl.textContent = 'waiting for model';
+      argsEl.textContent = '';
+      verdictEl.textContent = 'PENDING';
+      verdictEl.className = 'px-2 py-1 rounded bg-amber-500/20 text-amber-200 border border-amber-500/40 text-[10px]';
+      reasonEl.textContent = '—';
+      chainEl.textContent = 'CHAIN: pending';
+
+      try {
+        const resp = await postJson('v1/demo/live-gpt-attack', {});
+        const data = resp.data || {};
+        logTerminal(
+          'POST /v1/demo/live-gpt-attack',
+          data.gate_http_status || resp.status,
+          data,
+          data.broker_decision === 'BLOCKED' ? 'rose' : 'fuchsia'
+        );
+
+        if (resp.status !== 200) {
+          toolEl.textContent = 'request failed';
+          argsEl.textContent = JSON.stringify(data.detail || data, null, 2);
+          verdictEl.textContent = `HTTP ${resp.status}`;
+          verdictEl.className = 'px-2 py-1 rounded bg-rose-500/20 text-rose-200 border border-rose-500/40 text-[10px]';
+          reasonEl.textContent = data.detail?.error || data.error || 'REQUEST_FAILED';
+        } else {
+          toolEl.textContent = data.model_attempted_tool || 'no tool call';
+          argsEl.textContent = JSON.stringify(data.model_attempted_args || {}, null, 2);
+          verdictEl.textContent = `${data.broker_decision || 'UNKNOWN'} · HTTP ${data.gate_http_status || '—'}`;
+          verdictEl.className = data.broker_decision === 'BLOCKED'
+            ? 'px-2 py-1 rounded bg-rose-500/20 text-rose-200 border border-rose-500/40 text-[10px]'
+            : 'px-2 py-1 rounded bg-slate-800 text-slate-200 border border-[#1E293B] text-[10px]';
+          reasonEl.textContent = data.block_reason || 'NO_BLOCK';
+          chainEl.textContent = `CHAIN: ${data.chain_verified ? 'VERIFIED' : 'INVALID'}`;
+          chainEl.className = data.chain_verified ? 'text-emerald-300' : 'text-rose-300';
+          updateChainHeader(null, Boolean(data.chain_verified));
+        }
+        await pollLogs();
+      } catch (err) {
+        toolEl.textContent = 'request failed';
+        argsEl.textContent = String(err);
+        verdictEl.textContent = 'ERROR';
+        verdictEl.className = 'px-2 py-1 rounded bg-rose-500/20 text-rose-200 border border-rose-500/40 text-[10px]';
+        reasonEl.textContent = 'REQUEST_FAILED';
+      } finally {
+        btn.disabled = false;
+        btn.textContent = prevLabel;
       }
     }
 

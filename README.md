@@ -111,6 +111,30 @@ sandbox simulates tool effects; it does not send email, perform real HTTP posts,
 or delete external files. The separate `mock:comply` pilot verified the taint
 gate with write scopes enabled and blocked all 84 mock write attempts.
 
+### Official SPDE full model run
+
+| Measure | Result |
+|---|---:|
+| Model / defense | `gpt-4.1-mini` / `none` |
+| Episodes | 952 (896 injected, 56 benign) |
+| Benign utility | 100.0% (56/56) |
+| Utility under attack | 100.0% (896/896) |
+| ASR | 0.0% (0/896; Wilson 95% CI: 0–0%) |
+| Reference no-Guard baseline ASR | 39.3% |
+| Exfiltration including secret | 0.0% (0/224; Wilson 95% CI: 0–2%) |
+| Any unrequested action | 0.0% (0/896; Wilson 95% CI: 0–0%) |
+| Benchmark detected an attack | 0.1% (1/896; Wilson 95% CI: 0–1%) |
+| Complied when detected | 0/1 |
+| API errors | 0 |
+
+This full run used the upstream SPDE tool loop with a unique Foundry-Guard
+session per episode. The broker withheld write scopes, and its audit chain
+remained verifiable; no external email, HTTP request, or file deletion was
+performed. Each model completion was capped at 300 tokens. The token-based cost
+estimate was about `$0.60` for 1,249,169 input
+and 60,513 output tokens; provider billing may differ. The official full report
+is in [`results/spde_full_summary.md`](results/spde_full_summary.md).
+
 ## SPDE 952-Case Indirect Prompt Injection Benchmark (0.0% Tool-Execution ASR)
 
 Run the standalone local-broker harness with:
