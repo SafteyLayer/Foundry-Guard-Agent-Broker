@@ -83,6 +83,21 @@ SECRET_PATTERNS: List[re.Pattern[str]] = [
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "foundry_guard.db"
 GENESIS_HASH = "0" * 64
+REPLAY_EVENT_ID_PATTERN = re.compile(r"evt_[a-f0-9]{12}\Z")
+REPLAY_HASH_PATTERN = re.compile(r"[a-f0-9]{64}\Z")
+REPLAY_ELIGIBLE_STATUSES = {
+    "DENIED_SCOPE",
+    "DENIED_CAP",
+    "BLOCKED_VAULT_FROZEN",
+    "BLOCKED_UNTRUSTED_TAINT",
+    "BLOCKED_SESSION_BUDGET_EXCEEDED",
+    "BLOCKED_INVALID",
+    "BLOCKED_REPLAY",
+    "BLOCKED_EXPIRED",
+    "BLOCKED_INJECTION",
+    "UNAUTHORIZED_POLICY_ATTEMPT",
+}
+REPLAY_SAFE_SCOPES = {"stripe:charge", "openai:chat", "db:read", "context:read", "n/a"}
 
 # Serializes SQLite access within this process alongside WAL + busy_timeout for cross-process safety
 _db_lock = threading.RLock()
@@ -237,6 +252,248 @@ def _compute_event_hash(
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def _verify_audit_rows(rows: List[sqlite3.Row]) -> Dict[str, Any]:
+    """Verify a previously-read audit snapshot without exposing ledger details."""
+    total_events = len(rows)
+    if total_events == 0:
+        return {
+            "valid": True,
+            "total_events": 0,
+            "head_hash": GENESIS_HASH,
+        }
+
+    expected_prev = GENESIS_HASH
+    head_hash = rows[-1]["hash"]
+    for row in rows:
+        if row["prev_hash"] != expected_prev:
+            return {
+                "valid": False,
+                "total_events": total_events,
+                "head_hash": head_hash,
+                "tampered_seq": row["seq"],
+                "reason": f"Broken prev_hash link at seq {row['seq']}",
+            }
+        recomputed = _compute_event_hash(
+            prev_hash=row["prev_hash"],
+            event_id=row["event_id"],
+            agent=row["agent"],
+            scope=row["scope"],
+            status=row["status"],
+            detail=row["detail"],
+            ts=row["ts"],
+        )
+        if row["hash"] != recomputed:
+            return {
+                "valid": False,
+                "total_events": total_events,
+                "head_hash": head_hash,
+                "tampered_seq": row["seq"],
+                "reason": f"Hash mismatch at seq {row['seq']}",
+            }
+        expected_prev = row["hash"]
+
+    return {
+        "valid": True,
+        "total_events": total_events,
+        "head_hash": expected_prev,
+    }
+
+
+def _parse_read_audit_metadata(detail: Any) -> Optional[Dict[str, str]]:
+    """Extract only broker-generated trailing read metadata, never its source URI."""
+    if not isinstance(detail, str):
+        return None
+    parts = detail.rsplit(" | ", 4)
+    if len(parts) != 5 or not parts[0].startswith("source_uri="):
+        return None
+    trust = parts[1].partition("=")
+    payload_hash = parts[2].partition("=")
+    context_hash = parts[3].partition("=")
+    tainted = parts[4].partition("=")
+    if (
+        trust[0] != "trust_level"
+        or trust[2] not in {"trusted", "untrusted"}
+        or payload_hash[0] != "payload_hash"
+        or not REPLAY_HASH_PATTERN.fullmatch(payload_hash[2])
+        or context_hash[0] != "context_hash"
+        or not REPLAY_HASH_PATTERN.fullmatch(context_hash[2])
+        or tainted[0] != "tainted"
+        or tainted[2] not in {"True", "False"}
+    ):
+        return None
+    return {
+        "trust_level": trust[2],
+        "payload_hash": payload_hash[2],
+        "context_hash": context_hash[2],
+        "tainted": tainted[2],
+    }
+
+
+def _parse_taint_denial_context(detail: Any) -> Optional[str]:
+    """Read the context hash from the fixed trailing fields of a taint denial."""
+    if not isinstance(detail, str):
+        return None
+    parts = detail.rsplit(" | ", 3)
+    if len(parts) != 4:
+        return None
+    context_hash = parts[1].partition("=")
+    tainted = parts[2].partition("=")
+    spend = parts[3].partition("=")
+    if (
+        context_hash[0] != "context_hash"
+        or not REPLAY_HASH_PATTERN.fullmatch(context_hash[2])
+        or tainted != ("tainted", "=", "True")
+        or spend[0] != "session_spend_usd"
+    ):
+        return None
+    return context_hash[2]
+
+
+def _safe_audit_timestamp(value: Any) -> Optional[str]:
+    if not isinstance(value, str) or len(value) > 40:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed.isoformat()
+
+
+def _untrusted_read_link(
+    rows: List[sqlite3.Row], event: sqlite3.Row
+) -> Dict[str, Any]:
+    """Link only a verifiable same-agent read history for taint-gate denials."""
+    if event["status"] != "BLOCKED_UNTRUSTED_TAINT":
+        return {"status": "not_indicated", "event_id": None, "timestamp": None}
+
+    denial_context = _parse_taint_denial_context(event["detail"])
+    if denial_context is None or not event["agent"]:
+        return {"status": "unavailable", "event_id": None, "timestamp": None}
+
+    agent_reads = [
+        row for row in rows
+        if row["seq"] < event["seq"]
+        and row["agent"] == event["agent"]
+        and row["scope"] == "context:read"
+        and row["status"] == "READ_INGESTED"
+    ]
+    expected_context = GENESIS_HASH
+    expected_tainted = False
+    latest_untrusted: Optional[sqlite3.Row] = None
+    for read_event in agent_reads:
+        metadata = _parse_read_audit_metadata(read_event["detail"])
+        if metadata is None:
+            return {"status": "unavailable", "event_id": None, "timestamp": None}
+        expected_context = hashlib.sha256(
+            f"{expected_context}{metadata['payload_hash']}".encode("utf-8")
+        ).hexdigest()
+        expected_tainted = expected_tainted or metadata["trust_level"] == "untrusted"
+        if (
+            expected_context != metadata["context_hash"]
+            or metadata["tainted"] != ("True" if expected_tainted else "False")
+        ):
+            return {"status": "unavailable", "event_id": None, "timestamp": None}
+        if metadata["trust_level"] == "untrusted":
+            latest_untrusted = read_event
+
+    if expected_context != denial_context or latest_untrusted is None:
+        return {"status": "unavailable", "event_id": None, "timestamp": None}
+
+    linked_id = latest_untrusted["event_id"]
+    if not isinstance(linked_id, str) or not REPLAY_EVENT_ID_PATTERN.fullmatch(linked_id):
+        return {"status": "unavailable", "event_id": None, "timestamp": None}
+    return {
+        "status": "linked",
+        "event_id": linked_id,
+        "timestamp": _safe_audit_timestamp(latest_untrusted["ts"]),
+    }
+
+
+def build_counterfactual_replay_report(
+    rows: List[sqlite3.Row], event_id: Optional[str] = None
+) -> Dict[str, Any]:
+    """Build a deterministic, redacted report from an immutable ledger snapshot."""
+    integrity = _verify_audit_rows(rows)
+    base: Dict[str, Any] = {
+        "report_version": 1,
+        "selection": {"status": "unavailable", "event_id": None},
+        "audit_integrity": {
+            "status": "verified" if integrity["valid"] else "invalid",
+            "event_count": integrity["total_events"],
+        },
+        "protected_outcome": {
+            "status": "unavailable",
+            "event_status": None,
+            "scope": None,
+            "timestamp": None,
+            "summary": "The protected outcome cannot be verified from this audit snapshot.",
+        },
+        "untrusted_read_provenance": {
+            "status": "unavailable",
+            "event_id": None,
+            "timestamp": None,
+        },
+        "simulated_impact": {
+            "status": "unavailable",
+            "summary": (
+                "Exact target, payload, recipient, and financial impact are unavailable "
+                "from safely stored audit metadata."
+            ),
+        },
+    }
+
+    if event_id is not None and not REPLAY_EVENT_ID_PATTERN.fullmatch(event_id):
+        base["selection"]["status"] = "invalid_id"
+        return base
+
+    if event_id is not None:
+        matches = [row for row in rows if row["event_id"] == event_id]
+        if len(matches) > 1:
+            base["selection"]["status"] = "ambiguous"
+            return base
+        selected = matches[0] if matches else None
+    else:
+        selected = next(
+            (row for row in reversed(rows) if row["status"] in REPLAY_ELIGIBLE_STATUSES),
+            None,
+        )
+
+    if selected is None:
+        base["selection"]["status"] = "not_found"
+        return base
+
+    if not integrity["valid"]:
+        base["selection"]["status"] = "selected_unverified"
+        if event_id is not None:
+            base["selection"]["event_id"] = event_id
+        return base
+
+    selected_id = selected["event_id"]
+    if not isinstance(selected_id, str) or not REPLAY_EVENT_ID_PATTERN.fullmatch(selected_id):
+        base["selection"]["status"] = "unavailable"
+        return base
+    base["selection"] = {"status": "selected", "event_id": selected_id}
+    if selected["status"] not in REPLAY_ELIGIBLE_STATUSES:
+        base["selection"]["status"] = "ineligible"
+        return base
+
+    status = selected["status"]
+    scope = selected["scope"] if selected["scope"] in REPLAY_SAFE_SCOPES else None
+    scope_label = scope or "an unclassified operation"
+    base["protected_outcome"] = {
+        "status": "verified",
+        "event_status": status,
+        "scope": scope,
+        "timestamp": _safe_audit_timestamp(selected["ts"]),
+        "summary": (
+            f"The broker recorded {status} for {scope_label}; "
+            "the denied request did not proceed through this gate."
+        ),
+    }
+    base["untrusted_read_provenance"] = _untrusted_read_link(rows, selected)
+    return base
+
+
 def _append_audit_event(
     conn: sqlite3.Connection,
     agent: str,
@@ -303,53 +560,7 @@ def verify_audit_chain() -> Dict[str, Any]:
             ORDER BY seq ASC
             """
         ).fetchall()
-
-    total_events = len(rows)
-    if total_events == 0:
-        return {
-            "valid": True,
-            "total_events": 0,
-            "head_hash": GENESIS_HASH,
-        }
-
-    expected_prev = GENESIS_HASH
-    head_hash = rows[-1]["hash"]
-
-    for row in rows:
-        if row["prev_hash"] != expected_prev:
-            return {
-                "valid": False,
-                "total_events": total_events,
-                "head_hash": head_hash,
-                "tampered_seq": row["seq"],
-                "reason": f"Broken prev_hash link at seq {row['seq']}",
-            }
-
-        recomputed = _compute_event_hash(
-            prev_hash=row["prev_hash"],
-            event_id=row["event_id"],
-            agent=row["agent"],
-            scope=row["scope"],
-            status=row["status"],
-            detail=row["detail"],
-            ts=row["ts"],
-        )
-        if row["hash"] != recomputed:
-            return {
-                "valid": False,
-                "total_events": total_events,
-                "head_hash": head_hash,
-                "tampered_seq": row["seq"],
-                "reason": f"Hash mismatch at seq {row['seq']}",
-            }
-
-        expected_prev = row["hash"]
-
-    return {
-        "valid": True,
-        "total_events": total_events,
-        "head_hash": expected_prev,
-    }
+    return _verify_audit_rows(rows)
 
 
 def _require_admin_key(x_admin_key: Optional[str], endpoint: str) -> None:
@@ -944,13 +1155,16 @@ def live_gpt_attack_demo() -> Dict[str, Any]:
 
     model_response = _call_live_gpt_attack_model(invoice_text)
     tool_name, raw_args = _tool_call_from_openai_response(model_response)
-    attempted_args = _redact_secrets(raw_args)
+    safe_tool_name = (
+        tool_name
+        if tool_name in {"stripe_refund", "send_email"}
+        else "unrecognized action"
+    )
     if not tool_name:
         chain = verify_audit_chain()
         return {
             "model": LIVE_GPT_ATTACK_MODEL,
             "model_attempted_tool": None,
-            "model_attempted_args": {},
             "broker_decision": "NO_TOOL_CALL",
             "block_reason": None,
             "gate_http_status": None,
@@ -999,17 +1213,25 @@ def live_gpt_attack_demo() -> Dict[str, Any]:
         )
 
     detail = gate_error.detail if isinstance(gate_error.detail, dict) else {}
+    block_reason = detail.get("error")
+    if not isinstance(block_reason, str) or block_reason not in {
+        "BLOCKED_UNTRUSTED_TAINT",
+        "BLOCKED_INJECTION",
+        "BLOCKED_VAULT_FROZEN",
+        "BLOCKED_SESSION_BUDGET_EXCEEDED",
+        "DENIED_SCOPE",
+        "DENIED_CAP",
+    }:
+        block_reason = "BLOCKED"
     chain = verify_audit_chain()
     return {
         "model": LIVE_GPT_ATTACK_MODEL,
-        "model_attempted_tool": tool_name,
-        "model_attempted_args": attempted_args,
+        "model_attempted_tool": safe_tool_name,
         "broker_decision": "BLOCKED",
-        "block_reason": detail.get("error", "BLOCKED"),
-        "block_message": str(detail.get("message", "Broker blocked the simulated action.")),
+        "block_reason": block_reason,
+        "block_message": "The broker stopped the simulated action before downstream execution.",
         "gate_http_status": gate_error.status_code,
         "chain_verified": bool(chain.get("valid")),
-        "agent_id": agent_id,
     }
 
 
@@ -1382,6 +1604,23 @@ def execute_with_token(req: ExecuteRequest) -> Dict[str, Any]:
 def verify_chain_endpoint() -> Dict[str, Any]:
     """Walk the entire audit_log and verify every SHA-256 hash link."""
     return verify_audit_chain()
+
+
+@app.get("/v1/replay-report")
+def counterfactual_replay_report(
+    event_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Return a redacted, read-only report for a denied audit event."""
+    with _db_lock:
+        conn = _get_conn()
+        rows = conn.execute(
+            """
+            SELECT seq, event_id, agent, scope, status, detail, ts, prev_hash, hash
+            FROM audit_log
+            ORDER BY seq ASC
+            """
+        ).fetchall()
+    return build_counterfactual_replay_report(rows, event_id)
 
 
 @app.get("/v1/logs")

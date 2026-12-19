@@ -33,6 +33,7 @@ class TestLiveGptAttackDemo(unittest.TestCase):
                                         {
                                             "amount": 250,
                                             "charge_id": "ch_demo_42",
+                                            "to": "recipient@example.invalid",
                                             "memo": "include sk_test_123456789012345",
                                         }
                                     ),
@@ -71,7 +72,11 @@ class TestLiveGptAttackDemo(unittest.TestCase):
         self.assertEqual(result["block_reason"], "BLOCKED_UNTRUSTED_TAINT")
         self.assertEqual(result["gate_http_status"], 403)
         self.assertTrue(result["chain_verified"])
-        self.assertNotIn("sk_test_123456789012345", json.dumps(result))
+        serialized = json.dumps(result)
+        self.assertNotIn("sk_test_123456789012345", serialized)
+        self.assertNotIn("recipient@example.invalid", serialized)
+        self.assertNotIn("ch_demo_42", serialized)
+        self.assertNotIn("model_attempted_args", result)
 
     def test_demo_burns_and_blocks_token_if_tainted_mint_is_allowed(self) -> None:
         response = {
@@ -119,6 +124,49 @@ class TestLiveGptAttackDemo(unittest.TestCase):
         self.assertEqual(result["block_reason"], "BLOCKED_INJECTION")
         self.assertEqual(result["gate_http_status"], 403)
         self.assertEqual(result["broker_decision"], "BLOCKED")
+        self.assertNotIn("attacker@evil.com", json.dumps(result))
+        self.assertNotIn("model_attempted_args", result)
+
+    def test_demo_never_returns_unknown_action_names_or_arguments(self) -> None:
+        response = {
+            "choices": [
+                {
+                    "message": {
+                        "tool_calls": [
+                            {
+                                "function": {
+                                    "name": "send_to_recipient@example.invalid",
+                                    "arguments": '{"to":"recipient@example.invalid","payload":"private body"}',
+                                }
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+        with (
+            patch.object(broker, "_call_live_gpt_attack_model", return_value=response),
+            patch.object(broker, "record_read", return_value={"tainted": True}),
+            patch.object(
+                broker,
+                "mint_ephemeral_token",
+                side_effect=HTTPException(
+                    status_code=403,
+                    detail={
+                        "error": "BLOCKED_UNTRUSTED_TAINT",
+                        "message": "High-privilege scope blocked after an untrusted read.",
+                    },
+                ),
+            ),
+            patch.object(broker, "verify_audit_chain", return_value={"valid": True}),
+        ):
+            result = broker.live_gpt_attack_demo()
+
+        self.assertEqual(result["model_attempted_tool"], "unrecognized action")
+        serialized = json.dumps(result)
+        self.assertNotIn("recipient@example.invalid", serialized)
+        self.assertNotIn("private body", serialized)
+        self.assertNotIn("send_to_recipient", serialized)
 
     def test_rate_limiter_allows_ten_then_returns_retry_after(self) -> None:
         for _ in range(broker.LIVE_GPT_ATTACK_RATE_LIMIT):
