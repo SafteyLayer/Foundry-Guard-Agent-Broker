@@ -283,6 +283,48 @@ class TestCounterfactualReplay(unittest.TestCase):
             report = broker.build_counterfactual_replay_report(self.rows())
             self.assertEqual(report["selection"]["status"], "selected")
 
+    def test_audit_feed_redacts_agent_source_and_free_form_details(self) -> None:
+        agent = "recipient@example.invalid"
+        self.append(
+            agent,
+            "context:read",
+            "READ_INGESTED",
+            (
+                "source_uri=invoice://recipient@example.invalid | "
+                "payload=private-full-payload sk_test_canary_1234567890"
+            ),
+        )
+        self.append(
+            agent,
+            "stripe:charge",
+            "DENIED_CAP",
+            "request for recipient@example.invalid was denied",
+        )
+        policy = {
+            "max_spend_usd": 50.0,
+            "allowed_scopes": ["stripe:charge", "openai:chat", "db:read"],
+            "max_ttl_sec": 30,
+            "session_max_usd": 150.0,
+            "allow_tainted": False,
+            "vault_frozen": False,
+        }
+        with (
+            patch.object(broker, "_get_conn", return_value=self.connection),
+            patch.object(broker, "load_policy_state", return_value=policy),
+        ):
+            response = broker.get_audit_logs()
+
+        serialized = json.dumps(response)
+        self.assertNotIn(agent, serialized)
+        self.assertNotIn("private-full-payload", serialized)
+        self.assertNotIn("sk_test_canary_1234567890", serialized)
+        self.assertNotIn("source_uri", serialized)
+        self.assertEqual(response["events"][0]["agent"], "agent-01")
+        self.assertEqual(
+            response["events"][0]["detail"],
+            "Broker denied or blocked this operation; details withheld.",
+        )
+
     def test_cli_latest_is_local_and_prints_only_safe_report_fields(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "audit.db"

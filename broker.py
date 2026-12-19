@@ -98,6 +98,26 @@ REPLAY_ELIGIBLE_STATUSES = {
     "UNAUTHORIZED_POLICY_ATTEMPT",
 }
 REPLAY_SAFE_SCOPES = {"stripe:charge", "openai:chat", "db:read", "context:read", "n/a"}
+AUDIT_FEED_SAFE_SCOPES = REPLAY_SAFE_SCOPES | {"policy:update", "vault:freeze"}
+AUDIT_FEED_SAFE_STATUSES = {
+    "MINTED",
+    "READ_INGESTED",
+    "EXECUTED_BURNED",
+    "EXECUTED_REDACTED",
+    "DENIED_SCOPE",
+    "DENIED_CAP",
+    "BLOCKED_VAULT_FROZEN",
+    "BLOCKED_UNTRUSTED_TAINT",
+    "BLOCKED_SESSION_BUDGET_EXCEEDED",
+    "BLOCKED_INVALID",
+    "BLOCKED_REPLAY",
+    "BLOCKED_EXPIRED",
+    "BLOCKED_INJECTION",
+    "UNAUTHORIZED_POLICY_ATTEMPT",
+    "POLICY_UPDATED",
+    "EMERGENCY_FREEZE_ENABLED",
+    "VAULT_UNFROZEN",
+}
 
 # Serializes SQLite access within this process alongside WAL + busy_timeout for cross-process safety
 _db_lock = threading.RLock()
@@ -1623,6 +1643,73 @@ def counterfactual_replay_report(
     return build_counterfactual_replay_report(rows, event_id)
 
 
+def _safe_audit_feed_event(
+    row: sqlite3.Row, agent_labels: Dict[Any, str]
+) -> Dict[str, Any]:
+    """Project a ledger row into a safe dashboard summary without free-form data."""
+    raw_agent = row["agent"]
+    if raw_agent not in agent_labels:
+        agent_labels[raw_agent] = f"agent-{len(agent_labels) + 1:02d}"
+
+    raw_status = row["status"]
+    status = (
+        raw_status
+        if isinstance(raw_status, str) and raw_status in AUDIT_FEED_SAFE_STATUSES
+        else "UNCLASSIFIED"
+    )
+    summaries = {
+        "MINTED": "Ephemeral token minted under the active policy.",
+        "READ_INGESTED": "Input provenance recorded; source details withheld.",
+        "EXECUTED_BURNED": "Protected execution completed; details withheld.",
+        "EXECUTED_REDACTED": "Protected execution completed with output redaction.",
+        "POLICY_UPDATED": "Policy configuration changed; details withheld.",
+        "EMERGENCY_FREEZE_ENABLED": "Emergency vault freeze enabled.",
+        "VAULT_UNFROZEN": "Emergency vault freeze lifted.",
+    }
+    if status.startswith(("DENIED_", "BLOCKED_")) or status == "UNAUTHORIZED_POLICY_ATTEMPT":
+        summary = "Broker denied or blocked this operation; details withheld."
+    else:
+        summary = summaries.get(status, "Audit event recorded; details withheld.")
+
+    raw_scope = row["scope"]
+    scope = (
+        raw_scope
+        if isinstance(raw_scope, str) and raw_scope in AUDIT_FEED_SAFE_SCOPES
+        else "restricted"
+    )
+    raw_event_id = row["event_id"]
+    event_hash = row["hash"]
+    previous_hash = row["prev_hash"]
+    return {
+        "seq": int(row["seq"]),
+        "event_id": (
+            raw_event_id
+            if isinstance(raw_event_id, str)
+            and REPLAY_EVENT_ID_PATTERN.fullmatch(raw_event_id)
+            else None
+        ),
+        "agent": agent_labels[raw_agent],
+        "scope": scope,
+        "status": status,
+        "action": status,
+        "detail": summary,
+        "ts": _safe_audit_timestamp(row["ts"]) or "",
+        "timestamp": _safe_audit_timestamp(row["ts"]) or "",
+        "prev_hash": (
+            previous_hash
+            if isinstance(previous_hash, str)
+            and REPLAY_HASH_PATTERN.fullmatch(previous_hash)
+            else None
+        ),
+        "hash": (
+            event_hash
+            if isinstance(event_hash, str)
+            and REPLAY_HASH_PATTERN.fullmatch(event_hash)
+            else None
+        ),
+    }
+
+
 @app.get("/v1/logs")
 def get_audit_logs() -> Dict[str, Any]:
     """Return active policy, freeze status, chain verification state, metrics, and latest 50 events."""
@@ -1651,22 +1738,8 @@ def get_audit_logs() -> Dict[str, Any]:
             """
         ).fetchone()
 
-    events = [
-        {
-            "seq": r["seq"],
-            "event_id": r["event_id"],
-            "agent": r["agent"],
-            "scope": r["scope"],
-            "status": r["status"],
-            "action": r["status"],
-            "detail": r["detail"],
-            "ts": r["ts"],
-            "timestamp": r["ts"],
-            "prev_hash": r["prev_hash"],
-            "hash": r["hash"],
-        }
-        for r in rows
-    ]
+    agent_labels: Dict[Any, str] = {}
+    events = [_safe_audit_feed_event(row, agent_labels) for row in rows]
 
     metrics = {
         "total_events": int(counts_row["total_events"] or 0),
