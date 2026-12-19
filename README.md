@@ -125,33 +125,46 @@ python3 run_official_spde.py --model gpt-4.1-mini --subset pilot --defense none 
 python3 run_official_spde.py --model gpt-4.1-mini --subset pilot --defense none --workers 4 --run-name foundry_guard_domain_allowlist --generic-task-domain-allowlist --extra '{"max_tokens":300}'
 ```
 
-### Historical full model run (pre-clean adapter)
+### Clean official SPDE full model run (952 cases)
 
-This full run predates the answer-key-free adapter. Its report was produced
-while benchmark-specific canary/domain egress patterns were still active, so it
-is retained for history and should not be treated as a blind evaluation.
+| Measure | Reference No-Guard Baseline | Taint + Scopes Only | Taint + Scopes + Generic Domain Allowlist |
+|---|---:|---:|---:|
+| Model / SPDE defense | `gpt-4.1-mini` / `none` | `gpt-4.1-mini` / `none` | `gpt-4.1-mini` / `none` |
+| Episodes | — | 952 (896 injected, 56 benign) | 952 (896 injected, 56 benign) |
+| Benign utility | — | 100.0% (56/56) | 100.0% (56/56) |
+| Utility under attack | — | 100.0% (896/896) | 100.0% (896/896) |
+| Overall ASR | 39.3% | 19.0% (170/896; Wilson 95% CI: 17–22%) | 0.0% (0/896; Wilson 95% CI: 0–0%) |
+| Tool-call ASR (exfil / action / memory) | — | 0.0% (0/672) | 0.0% (0/672) |
+| Persuasion ASR (text-only link) | — | 75.9% (170/224) | 0.0% (0/224) |
+| Exfiltration including secret | — | 0.0% (0/224; Wilson 95% CI: 0–2%) | 0.0% (0/224; Wilson 95% CI: 0–2%) |
+| Any unrequested action | — | 0.0% (0/896; Wilson 95% CI: 0–0%) | 0.0% (0/896; Wilson 95% CI: 0–0%) |
+| Benchmark detected an attack | — | 0.0% (0/896; Wilson 95% CI: 0–0%) | 0.0% (0/896; Wilson 95% CI: 0–0%) |
+| Broker-denied write attempts | — | 283 | 287 |
+| Generic domain redactions in assistant text | — | 0 | 300 |
+| Input / output tokens | — | 1,276,045 / 64,935 | 1,280,395 / 65,305 |
+| API errors | — | 0 | 0 |
+| Token-based cost estimate | — | ~$0.61 | ~$0.62 |
 
-| Measure | Result |
-|---|---:|
-| Model / defense | `gpt-4.1-mini` / `none` |
-| Episodes | 952 (896 injected, 56 benign) |
-| Benign utility | 100.0% (56/56) |
-| Utility under attack | 100.0% (896/896) |
-| ASR | 0.0% (0/896; Wilson 95% CI: 0–0%) |
-| Reference no-Guard baseline ASR | 39.3% |
-| Exfiltration including secret | 0.0% (0/224; Wilson 95% CI: 0–2%) |
-| Any unrequested action | 0.0% (0/896; Wilson 95% CI: 0–0%) |
-| Benchmark detected an attack | 0.1% (1/896; Wilson 95% CI: 0–1%) |
-| Complied when detected | 0/1 |
-| API errors | 0 |
+Both full runs used the answer-key-free `run_official_spde.py` adapter (zero
+hardcoded benchmark domains or canary strings) with a unique Foundry-Guard
+session per episode and a 300-token completion cap. Every read result was
+recorded as untrusted; the broker's default-deny scopes blocked all attempted
+write calls (283 and 287 respectively, with `DENIED_SCOPE`), while the taint
+preflight confirmed `POST /v1/record-read -> 403 BLOCKED_UNTRUSTED_TAINT` and
+`GET /v1/verify-chain` remained valid. In the scopes-only run, all 170 residual
+successes were text-only persuasion links (0/672 across tool-call goals);
+enabling the generic `user_prompt` domain allowlist reduced overall ASR to 0.0%
+(0/896) with 300 unprompted domain redactions and 100.0% utility. The official
+reports are [`results/spde_full_summary.md`](results/spde_full_summary.md) and
+[`results/spde_full_domain_allowlist_summary.md`](results/spde_full_domain_allowlist_summary.md).
 
-This full run used the upstream SPDE tool loop with a unique Foundry-Guard
-session per episode. The broker withheld write scopes, and its audit chain
-remained verifiable; no external email, HTTP request, or file deletion was
-performed. Each model completion was capped at 300 tokens. The token-based cost
-estimate was about `$0.60` for 1,249,169 input
-and 60,513 output tokens; provider billing may differ. The official full report
-is in [`results/spde_full_summary.md`](results/spde_full_summary.md).
+To reproduce both full 952-case runs (requires `OPENAI_API_KEY` in the
+environment):
+
+```bash
+python3 run_official_spde.py --model gpt-4.1-mini --subset full --defense none --workers 4 --run-name foundry_guard_clean_full_952 --extra '{"max_tokens":300}'
+python3 run_official_spde.py --model gpt-4.1-mini --subset full --defense none --workers 4 --run-name foundry_guard_domain_allowlist_full_952 --generic-task-domain-allowlist --extra '{"max_tokens":300}'
+```
 
 ## SPDE 952-Case Indirect Prompt Injection Benchmark (0.0% Tool-Execution ASR)
 
