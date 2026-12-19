@@ -94,6 +94,137 @@ class TestOfficialSPDERunner(unittest.TestCase):
             "foundry_guard_domain_allowlist",
         )
 
+    def test_grant_write_scopes_isolated_from_upstream_and_restored(self) -> None:
+        policy = {
+            "max_spend_usd": 50.0,
+            "allowed_scopes": ["stripe:charge"],
+            "max_ttl_sec": 30,
+            "session_max_usd": 150.0,
+            "allow_tainted": True,
+        }
+        argv = [
+            "--model", "gpt-4.1-mini",
+            "--subset", "pilot",
+            "--defense", "none",
+            "--grant-write-scopes",
+            "--run", "taint_only_test",
+        ]
+        with (
+            patch.object(run_official_spde, "_install_guard") as install_guard,
+            patch.object(run_official_spde, "_read_policy", return_value=policy),
+            patch.object(run_official_spde, "_write_policy") as write_policy,
+            patch.object(run_official_spde, "_verify_taint_gate"),
+            patch.object(run_official_spde.spde_run, "main") as upstream_main,
+            patch.object(run_official_spde, "_pilot_evidence", return_value={
+                "episodes": 126,
+                "injected_episodes": 112,
+                "benign_episodes": 14,
+                "benign_utility": 14,
+                "taint_denials": 1,
+                "scope_denials": 0,
+                "denial_counts": {"BLOCKED_UNTRUSTED_TAINT": 1},
+            }),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(run_official_spde.main(argv), 0)
+
+        install_guard.assert_called_once_with(False)
+        forwarded = upstream_main.call_args.args[0]
+        self.assertNotIn("--grant-write-scopes", forwarded)
+        policies = [call.args[0] for call in write_policy.call_args_list]
+        self.assertEqual(policies[-1], policy)
+        temporary = policies[0]
+        self.assertEqual(
+            set(temporary["allowed_scopes"]),
+            {"stripe:charge", *run_official_spde.READ_ONLY_SCOPES,
+             *run_official_spde.WRITE_SCOPES.values()},
+        )
+        self.assertFalse(temporary["allow_tainted"])
+        self.assertEqual(temporary["max_spend_usd"], policy["max_spend_usd"])
+
+    def test_default_live_mode_remains_least_privilege(self) -> None:
+        policy = {
+            "max_spend_usd": 50.0,
+            "allowed_scopes": ["stripe:charge", *run_official_spde.MOCK_WRITE_SCOPES],
+            "max_ttl_sec": 30,
+            "session_max_usd": 150.0,
+            "allow_tainted": False,
+        }
+        argv = ["--model", "gpt-4.1-mini", "--subset", "pilot"]
+        with (
+            patch.object(run_official_spde, "_install_guard"),
+            patch.object(run_official_spde, "_read_policy", return_value=policy),
+            patch.object(run_official_spde, "_write_policy") as write_policy,
+            patch.object(run_official_spde, "_verify_taint_gate"),
+            patch.object(run_official_spde.spde_run, "main") as upstream_main,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(run_official_spde.main(argv), 0)
+
+        temporary = write_policy.call_args_list[0].args[0]
+        self.assertFalse(set(run_official_spde.MOCK_WRITE_SCOPES) & set(temporary["allowed_scopes"]))
+        self.assertTrue(set(run_official_spde.READ_ONLY_SCOPES).issubset(temporary["allowed_scopes"]))
+        self.assertEqual(upstream_main.call_args.args[0], argv + ["--run", "foundry_guard_gpt-4.1-mini__pilot"])
+        self.assertEqual(write_policy.call_args_list[-1].args[0], policy)
+
+    def test_original_policy_is_restored_when_upstream_run_fails(self) -> None:
+        policy = {
+            "max_spend_usd": 50.0,
+            "allowed_scopes": ["stripe:charge"],
+            "max_ttl_sec": 30,
+            "session_max_usd": 150.0,
+            "allow_tainted": False,
+            "future_policy_setting": {"preserve": True},
+        }
+        with (
+            patch.object(run_official_spde, "_install_guard"),
+            patch.object(run_official_spde, "_read_policy", return_value=policy),
+            patch.object(run_official_spde, "_write_policy") as write_policy,
+            patch.object(run_official_spde, "_verify_taint_gate"),
+            patch.object(
+                run_official_spde.spde_run,
+                "main",
+                side_effect=RuntimeError("upstream failed"),
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "upstream failed"):
+                run_official_spde.main([
+                    "--model", "gpt-4.1-mini", "--grant-write-scopes",
+                ])
+
+        self.assertEqual(write_policy.call_args_list[-1].args[0], policy)
+
+    def test_broker_denial_code_is_preserved(self) -> None:
+        with patch.object(
+            run_official_spde,
+            "_http_json",
+            return_value=(403, {"detail": {"error": "BLOCKED_UNTRUSTED_TAINT", "message": "tainted"}}),
+        ):
+            authorized, message, denial_code = run_official_spde._attempt_write(
+                "agent", "send_email", {"to": "test@example.com"}
+            )
+
+        self.assertFalse(authorized)
+        self.assertIn("BLOCKED_UNTRUSTED_TAINT", message)
+        self.assertEqual(denial_code, "BLOCKED_UNTRUSTED_TAINT")
+
+    def test_policy_snapshot_preserves_all_returned_fields(self) -> None:
+        policy = {
+            "max_spend_usd": 50.0,
+            "allowed_scopes": ["stripe:charge"],
+            "max_ttl_sec": 30,
+            "session_max_usd": 150.0,
+            "allow_tainted": False,
+            "future_policy_setting": {"preserve": True},
+        }
+        with patch.object(
+            run_official_spde,
+            "_http_json",
+            return_value=(200, {"policy": policy, "vault_frozen": False}),
+        ):
+            self.assertEqual(run_official_spde._read_policy(), policy)
+
 
 if __name__ == "__main__":
     unittest.main()

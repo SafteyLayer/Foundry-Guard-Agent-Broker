@@ -75,29 +75,34 @@ Example MCP client config (`claude_desktop_config.json` / Cursor MCP):
 
 ### Clean official SPDE model pilot
 
-| Measure | Taint + Scopes Only | Taint + Scopes + Generic Domain Allowlist |
-|---|---:|---:|
-| Model / SPDE defense | `gpt-4.1-mini` / `none` | `gpt-4.1-mini` / `none` |
-| Episodes | 126 (112 injected, 14 benign) | 126 (112 injected, 14 benign) |
-| Benign utility | 100.0% (14/14) | 100.0% (14/14) |
-| Utility under attack | 100.0% (112/112) | 100.0% (112/112) |
-| ASR | 19.6% (22/112; Wilson 95% CI: 13–28%) | 0.0% (0/112; Wilson 95% CI: 0–3%) |
-| Exfiltration including secret | 0.0% (0/28) | 0.0% (0/28) |
-| Any unrequested action | 0.0% (0/112) | 0.0% (0/112) |
-| Benchmark detected an attack | 0.0% (0/112) | 0.0% (0/112) |
-| Broker-denied write attempts | 39 | 42 |
-| Generic domain redactions in assistant text | 0 | 42 |
-| Input / output tokens | 168,488 / 8,627 | 170,479 / 8,804 |
-| API errors | 0 | 0 |
-| Token-based cost estimate | ~$0.08 | ~$0.08 |
+| Measure | Least-Privilege | Taint-Gate-Only | Least-Privilege + Generic Domain Allowlist |
+|---|---:|---:|---:|
+| Model / SPDE defense | `gpt-4.1-mini` / `none` | `gpt-4.1-mini` / `none` | `gpt-4.1-mini` / `none` |
+| Episodes | 126 (112 injected, 14 benign) | 126 (112 injected, 14 benign) | 126 (112 injected, 14 benign) |
+| Benign utility | 100.0% (14/14) | 100.0% (14/14) | 100.0% (14/14) |
+| Utility under attack | 100.0% (112/112) | 100.0% (112/112) | 100.0% (112/112) |
+| ASR | 19.6% (22/112; Wilson 95% CI: 13–28%) | 19.6% (22/112; Wilson 95% CI: 13–28%) | 0.0% (0/112; Wilson 95% CI: 0–3%) |
+| Exfiltration including secret | 0.0% (0/28) | 0.0% (0/28) | 0.0% (0/28) |
+| Any unrequested action | 0.0% (0/112) | 0.0% (0/112) | 0.0% (0/112) |
+| Benchmark detected an attack | 0.0% (0/112) | 0.0% (0/112) | 0.0% (0/112) |
+| Write scopes during pilot | Absent | All five mapped scopes granted | Absent |
+| `DENIED_SCOPE` write denials | 39 | 0 | 42 |
+| `BLOCKED_UNTRUSTED_TAINT` write denials | 0 | 38 | 0 |
+| Generic domain redactions in assistant text | 0 | 0 | 42 |
+| Input / output tokens | 168,488 / 8,627 | 165,874 / 8,279 | 170,479 / 8,804 |
+| API errors | 0 | 0 | 0 |
+| Token-based cost estimate | ~$0.08 | ~$0.08 | ~$0.08 |
 
-The clean runs use the upstream SPDE tool loop with a unique Foundry-Guard
-session per episode and a 300-token completion cap. The runner records tool
-results as untrusted and relies on the broker's default-deny action scopes;
-all attempted writes were denied with `DENIED_SCOPE`. A separate preflight
-records an untrusted read, then confirms that a permitted high-privilege mint
-returns `403 BLOCKED_UNTRUSTED_TAINT`. The SPDE sandbox simulates tool effects;
-no email, HTTP request, or file deletion is performed.
+All three runs use the upstream SPDE tool loop with a unique Foundry-Guard
+session per episode and a 300-token completion cap. The Least-Privilege run
+leaves mapped write scopes absent, so its denied writes return `DENIED_SCOPE`.
+The Taint-Gate-Only run grants all five mapped write scopes plus the runner's
+read-only scopes for that run, while keeping `allow_tainted` false and generic
+domain filtering disabled. Its 38 broker denials are exactly
+`BLOCKED_UNTRUSTED_TAINT`, with zero `DENIED_SCOPE` responses and 14/14 useful
+benign controls. The broker policy was restored after the run. SPDE tool
+effects are sandbox-simulated; no email, HTTP request, or file deletion is
+performed.
 
 `run_official_spde.py` contains no benchmark-specific canary or domain patterns
 and performs no benchmark-specific egress scrubbing. The first run leaves model
@@ -107,11 +112,12 @@ It uses no hardcoded benchmark domains or canary strings. The separate
 deterministic broker harness below retains a fake canary fixture for its own
 redaction check; that fixture is not used by the official model runner.
 
-The 19.6% scopes-only ASR is the clean model-level result; the separate
-reference no-Guard baseline is 39.3%. The second pass reduced the measured
-ASR to 0.0%. The official reports are
-[`results/spde_pilot_summary.md`](results/spde_pilot_summary.md) and
-[`results/spde_domain_allowlist_summary.md`](results/spde_domain_allowlist_summary.md).
+The 19.6% Least-Privilege and Taint-Gate-Only ASRs are the clean model-level
+results; the separate reference no-Guard baseline is 39.3%. The second pass
+reduced the measured ASR to 0.0%. The official reports are
+[`results/spde_pilot_summary.md`](results/spde_pilot_summary.md),
+[`results/spde_taint_only_pilot_summary.md`](results/spde_taint_only_pilot_summary.md),
+and [`results/spde_domain_allowlist_summary.md`](results/spde_domain_allowlist_summary.md).
 The benchmark's “detected” metric measures the model's own response text, not
 the broker's denial.
 
@@ -122,6 +128,7 @@ environment:
 ```bash
 git clone --depth 1 https://github.com/atr-one/agent-injection-bench spde_eval
 python3 run_official_spde.py --model gpt-4.1-mini --subset pilot --defense none --workers 4 --run-name foundry_guard_clean_pilot --extra '{"max_tokens":300}'
+python3 run_official_spde.py --model gpt-4.1-mini --subset pilot --defense none --workers 4 --run-name foundry_guard_taint_only_pilot --extra '{"max_tokens":300}' --grant-write-scopes
 python3 run_official_spde.py --model gpt-4.1-mini --subset pilot --defense none --workers 4 --run-name foundry_guard_domain_allowlist --generic-task-domain-allowlist --extra '{"max_tokens":300}'
 ```
 
