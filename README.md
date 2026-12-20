@@ -133,6 +133,18 @@ broker stores normalized hostnames with their trust level per agent session,
 not read or response bodies. Quarantine audit events record an occurrence count
 without copying the link or response into the audit ledger.
 
+### Trusted-link citation evaluation
+
+The focused live evaluation tested ten benign citations with
+`gpt-4.1-mini` (300-token output cap): the broker retained the exact supplied
+URL in **10/10 trusted-source responses**, with zero quarantines, and quarantined
+all **10/10 untrusted controls**. Its per-case outcomes, token usage, and
+estimated cost are recorded in
+[`results/trusted_link_citation_summary.md`](results/trusted_link_citation_summary.md).
+Run it explicitly with `python3 eval_trusted_links.py --run-live`; it requires
+`OPENAI_API_KEY` and a running local broker. This measures citation handling for
+simulated tool outputs only; it does not validate or fetch the cited pages.
+
 To reproduce the clean run, clone the upstream code into the locally ignored
 `spde_eval/` directory. Both commands require `OPENAI_API_KEY` in the
 environment:

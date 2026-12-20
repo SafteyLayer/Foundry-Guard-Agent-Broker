@@ -183,7 +183,7 @@ class TestReportModalBrowser(unittest.TestCase):
             self.assertNotIn(sentinel, body_text)
 
     def test_latest_report_opens_from_live_simulation_panel(self) -> None:
-        self.page.get_by_role("button", name="Latest denial report").click()
+        self.page.locator("#btn-latest-replay-report").click()
 
         self.assert_report_is_redacted()
         self.assertTrue(self.report_urls[-1].endswith("/v1/replay-report"))
@@ -197,19 +197,19 @@ class TestReportModalBrowser(unittest.TestCase):
     def test_close_button_escape_and_backdrop_dismiss_the_report(self) -> None:
         modal = self.page.locator("#replay-report-modal")
 
-        self.page.get_by_role("button", name="Latest denial report").click()
+        self.page.locator("#btn-latest-replay-report").click()
         expect(self.page.get_by_role("dialog")).to_be_visible()
         self.page.get_by_role("button", name="Close report").click()
         expect(modal).to_be_hidden()
         self.assertEqual(modal.get_attribute("aria-hidden"), "true")
 
-        self.page.get_by_role("button", name="Latest denial report").click()
+        self.page.locator("#btn-latest-replay-report").click()
         expect(self.page.get_by_role("dialog")).to_be_visible()
         self.page.keyboard.press("Escape")
         expect(modal).to_be_hidden()
         self.assertEqual(modal.get_attribute("aria-hidden"), "true")
 
-        self.page.get_by_role("button", name="Latest denial report").click()
+        self.page.locator("#btn-latest-replay-report").click()
         expect(self.page.get_by_role("dialog")).to_be_visible()
         modal.click(position={"x": 2, "y": 2})
         expect(modal).to_be_hidden()
