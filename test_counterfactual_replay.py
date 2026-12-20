@@ -31,7 +31,10 @@ class TestCounterfactualReplay(unittest.TestCase):
                 detail TEXT,
                 ts TEXT,
                 prev_hash TEXT,
-                hash TEXT
+                hash TEXT,
+                action_metadata_version INTEGER,
+                action_category TEXT,
+                impact_metadata TEXT
             )
             """
         )
@@ -44,10 +47,30 @@ class TestCounterfactualReplay(unittest.TestCase):
             self.connection, agent, scope, status, detail
         )
 
+    def rehash_first_event(self) -> None:
+        row = self.rows()[0]
+        event_hash = broker._compute_event_hash(
+            row["prev_hash"],
+            row["event_id"],
+            row["agent"],
+            row["scope"],
+            row["status"],
+            row["detail"],
+            row["ts"],
+            row["action_metadata_version"],
+            row["action_category"],
+            row["impact_metadata"],
+        )
+        self.connection.execute(
+            "UPDATE audit_log SET hash = ? WHERE seq = ?",
+            (event_hash, row["seq"]),
+        )
+
     def rows(self) -> list[sqlite3.Row]:
         return self.connection.execute(
             """
-            SELECT seq, event_id, agent, scope, status, detail, ts, prev_hash, hash
+            SELECT seq, event_id, agent, scope, status, detail, ts, prev_hash, hash,
+                   action_metadata_version, action_category, impact_metadata
             FROM audit_log ORDER BY seq ASC
             """
         ).fetchall()
@@ -95,6 +118,189 @@ class TestCounterfactualReplay(unittest.TestCase):
         self.assertNotIn("private-agent-id", json.dumps(expected))
         self.assertNotIn("secret detail", json.dumps(expected))
         self.assertEqual(expected, broker.build_counterfactual_replay_report(self.rows()))
+
+    def test_allowlisted_payment_metadata_reports_only_bounded_hypothetical_impact(self) -> None:
+        event = broker._append_audit_event(
+            self.connection,
+            "private-agent-id",
+            "stripe:charge",
+            "DENIED_CAP",
+            "recipient@example.invalid payload=sk_test_sensitive",
+            action_category="payment_charge",
+            impact_metadata={"requested_amount_usd": 42.75},
+        )
+
+        report = broker.build_counterfactual_replay_report(self.rows(), event["event_id"])
+        serialized = json.dumps(report)
+        self.assertEqual(report["audit_integrity"]["status"], "verified")
+        self.assertEqual(report["simulated_impact"]["status"], "bounded")
+        self.assertEqual(report["simulated_impact"]["action_metadata_version"], 1)
+        self.assertEqual(
+            report["simulated_impact"]["action_category"], "payment_charge"
+        )
+        self.assertEqual(report["simulated_impact"]["requested_amount_usd"], 42.75)
+        self.assertNotIn("recipient@example.invalid", serialized)
+        self.assertNotIn("sk_test_sensitive", serialized)
+        self.assertNotIn("private-agent-id", serialized)
+        self.assertNotIn("payload=", serialized)
+
+    def test_mint_gate_persists_bounded_action_metadata(self) -> None:
+        with patch.object(broker, "_get_conn", return_value=self.connection):
+            broker.init_db()
+            self.connection.execute(
+                "UPDATE policy_config SET max_spend_usd = 10.0 WHERE id = 1"
+            )
+            self.connection.commit()
+            with self.assertRaises(broker.HTTPException):
+                broker.mint_ephemeral_token(
+                    broker.MintRequest(
+                        agent="private-agent-id",
+                        scope="stripe:charge",
+                        amount=12.34,
+                        ttl=10,
+                    )
+                )
+
+        event = self.rows()[0]
+        self.assertEqual(event["action_metadata_version"], 1)
+        self.assertEqual(event["action_category"], "payment_charge")
+        self.assertEqual(
+            json.loads(event["impact_metadata"]),
+            {"requested_amount_usd": 12.34},
+        )
+        report = broker.build_counterfactual_replay_report(self.rows())
+        self.assertEqual(report["simulated_impact"]["status"], "bounded")
+        self.assertEqual(report["simulated_impact"]["requested_amount_usd"], 12.34)
+
+    def test_other_gate_logs_use_scope_allowlist_not_free_form_detail(self) -> None:
+        with patch.object(broker, "_get_conn", return_value=self.connection):
+            event = broker.log_event(
+                agent="private-agent-id",
+                scope="openai:chat",
+                status="BLOCKED_INJECTION",
+                detail="action_category=payment_charge recipient=private@example.invalid",
+            )
+
+        self.assertEqual(event["action_metadata_version"], 1)
+        self.assertEqual(event["action_category"], "model_request")
+        report = broker.build_counterfactual_replay_report(self.rows())
+        self.assertEqual(report["simulated_impact"]["status"], "unavailable")
+        self.assertEqual(report["simulated_impact"]["action_category"], "model_request")
+        self.assertNotIn("payment_charge", json.dumps(report))
+        self.assertNotIn("private@example.invalid", json.dumps(report))
+
+    def test_invalid_version_category_and_amount_metadata_stay_unavailable(self) -> None:
+        for column, value in (
+            ("action_metadata_version", 2),
+            ("action_category", "private-target"),
+            ("impact_metadata", '{"requested_amount_usd":1000000}'),
+        ):
+            with self.subTest(column=column):
+                self.connection.execute("DELETE FROM audit_log")
+                event = broker._append_audit_event(
+                    self.connection,
+                    "agent-a",
+                    "stripe:charge",
+                    "DENIED_CAP",
+                    "safe detail",
+                    action_category="payment_charge",
+                    impact_metadata={"requested_amount_usd": 12.0},
+                )
+                self.connection.execute(
+                    f"UPDATE audit_log SET {column} = ? WHERE event_id = ?",
+                    (value, event["event_id"]),
+                )
+                self.rehash_first_event()
+                report = broker.build_counterfactual_replay_report(self.rows())
+                self.assertEqual(report["audit_integrity"]["status"], "verified")
+                self.assertEqual(report["simulated_impact"]["status"], "unavailable")
+                self.assertIsNone(report["simulated_impact"]["requested_amount_usd"])
+                self.assertIsNone(report["simulated_impact"]["action_category"])
+
+    def test_tampered_structured_metadata_invalidates_the_audit_chain(self) -> None:
+        event = broker._append_audit_event(
+            self.connection,
+            "agent-a",
+            "stripe:charge",
+            "DENIED_CAP",
+            "safe detail",
+            action_category="payment_charge",
+            impact_metadata={"requested_amount_usd": 12.0},
+        )
+        self.connection.execute(
+            "UPDATE audit_log SET impact_metadata = ? WHERE event_id = ?",
+            ('{"requested_amount_usd":99.0}', event["event_id"]),
+        )
+
+        report = broker.build_counterfactual_replay_report(
+            self.rows(), event["event_id"]
+        )
+        self.assertEqual(report["audit_integrity"]["status"], "invalid")
+        self.assertEqual(report["selection"]["status"], "selected_unverified")
+        self.assertEqual(report["simulated_impact"]["status"], "unavailable")
+        self.assertIsNone(report["simulated_impact"]["requested_amount_usd"])
+
+    def test_legacy_database_migrates_without_promoting_free_form_detail(self) -> None:
+        legacy = sqlite3.connect(":memory:")
+        legacy.row_factory = sqlite3.Row
+        legacy.execute(
+            """
+            CREATE TABLE audit_log (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id TEXT, agent TEXT, scope TEXT, status TEXT,
+                detail TEXT, ts TEXT, prev_hash TEXT, hash TEXT
+            )
+            """
+        )
+        event_id = "evt_0123456789ab"
+        agent = "agent-a"
+        scope = "stripe:charge"
+        status = "DENIED_CAP"
+        detail = "action_category=payment_charge amount=99.00 recipient=secret"
+        timestamp = "2026-12-19T00:00:00+00:00"
+        event_hash = broker._compute_event_hash(
+            broker.GENESIS_HASH,
+            event_id,
+            agent,
+            scope,
+            status,
+            detail,
+            timestamp,
+        )
+        legacy.execute(
+            """
+            INSERT INTO audit_log
+                (event_id, agent, scope, status, detail, ts, prev_hash, hash)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event_id,
+                agent,
+                scope,
+                status,
+                detail,
+                timestamp,
+                broker.GENESIS_HASH,
+                event_hash,
+            ),
+        )
+
+        with patch.object(broker, "_get_conn", return_value=legacy):
+            broker.init_db()
+
+        rows = legacy.execute(
+            """
+            SELECT seq, event_id, agent, scope, status, detail, ts, prev_hash, hash,
+                   action_metadata_version, action_category, impact_metadata
+            FROM audit_log ORDER BY seq
+            """
+        ).fetchall()
+        report = broker.build_counterfactual_replay_report(rows)
+        self.assertEqual(report["audit_integrity"]["status"], "verified")
+        self.assertEqual(report["simulated_impact"]["status"], "unavailable")
+        self.assertIsNone(report["simulated_impact"]["action_category"])
+        self.assertNotIn("secret", json.dumps(report))
+        legacy.close()
 
     def test_endpoint_selects_by_text_event_id_and_defaults_to_latest(self) -> None:
         first = self.append("agent-a", "stripe:charge", "DENIED_CAP")
@@ -339,12 +545,34 @@ class TestCounterfactualReplay(unittest.TestCase):
                 )
                 """
             )
-            broker._append_audit_event(
-                connection,
+            event_id = "evt_0123456789ab"
+            detail = "sk_test_sensitive-canary"
+            timestamp = "2026-12-19T00:00:00+00:00"
+            event_hash = broker._compute_event_hash(
+                broker.GENESIS_HASH,
+                event_id,
                 "recipient-is-private",
                 "stripe:charge",
                 "DENIED_CAP",
-                "sk_test_sensitive-canary",
+                detail,
+                timestamp,
+            )
+            connection.execute(
+                """
+                INSERT INTO audit_log
+                    (event_id, agent, scope, status, detail, ts, prev_hash, hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event_id,
+                    "recipient-is-private",
+                    "stripe:charge",
+                    "DENIED_CAP",
+                    detail,
+                    timestamp,
+                    broker.GENESIS_HASH,
+                    event_hash,
+                ),
             )
             connection.commit()
             connection.close()

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -98,6 +99,13 @@ REPLAY_ELIGIBLE_STATUSES = {
     "UNAUTHORIZED_POLICY_ATTEMPT",
 }
 REPLAY_SAFE_SCOPES = {"stripe:charge", "openai:chat", "db:read", "context:read", "n/a"}
+ACTION_CATEGORY_BY_SCOPE = {
+    "stripe:charge": "payment_charge",
+    "openai:chat": "model_request",
+    "db:read": "database_read",
+    "context:read": "context_read",
+}
+MAX_REPLAY_IMPACT_USD = 100_000.0
 AUDIT_FEED_SAFE_SCOPES = REPLAY_SAFE_SCOPES | {"policy:update", "vault:freeze"}
 AUDIT_FEED_SAFE_STATUSES = {
     "MINTED",
@@ -174,7 +182,10 @@ def init_db() -> None:
                 detail TEXT,
                 ts TEXT,
                 prev_hash TEXT,
-                hash TEXT
+                hash TEXT,
+                action_metadata_version INTEGER,
+                action_category TEXT,
+                impact_metadata TEXT
             )
             """
         )
@@ -207,6 +218,14 @@ def init_db() -> None:
             conn.execute("ALTER TABLE tokens ADD COLUMN context_hash TEXT NOT NULL DEFAULT ''")
         if "tainted" not in token_columns:
             conn.execute("ALTER TABLE tokens ADD COLUMN tainted INTEGER NOT NULL DEFAULT 0")
+        audit_columns = {row["name"] for row in conn.execute("PRAGMA table_info(audit_log)")}
+        for column, definition in (
+            ("action_metadata_version", "INTEGER"),
+            ("action_category", "TEXT"),
+            ("impact_metadata", "TEXT"),
+        ):
+            if column not in audit_columns:
+                conn.execute(f"ALTER TABLE audit_log ADD COLUMN {column} {definition}")
         policy_columns = {row["name"] for row in conn.execute("PRAGMA table_info(policy_config)")}
         if "session_max_usd" not in policy_columns:
             conn.execute(
@@ -267,9 +286,71 @@ def _compute_event_hash(
     status: str,
     detail: str,
     ts: str,
+    action_metadata_version: Any = None,
+    action_category: Any = None,
+    impact_metadata: Any = None,
 ) -> str:
     raw = f"{prev_hash}|{event_id}|{agent}|{scope}|{status}|{detail}|{ts}"
+    if any(value is not None for value in (
+        action_metadata_version, action_category, impact_metadata
+    )):
+        raw += "|action_metadata=" + json.dumps(
+            [action_metadata_version, action_category, impact_metadata],
+            ensure_ascii=True,
+            separators=(",", ":"),
+        )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _row_value(row: Any, key: str) -> Any:
+    """Read an optional audit field from both migrated and legacy row shapes."""
+    try:
+        return row[key] if key in row.keys() else None
+    except (AttributeError, KeyError, TypeError):
+        return None
+
+
+def _verified_action_metadata(row: Any) -> Optional[Dict[str, Any]]:
+    """Return only supported, scope-consistent, bounded structured action metadata."""
+    version = _row_value(row, "action_metadata_version")
+    category = _row_value(row, "action_category")
+    impact_raw = _row_value(row, "impact_metadata")
+    scope = _row_value(row, "scope")
+    if (
+        type(version) is not int
+        or version != 1
+        or not isinstance(scope, str)
+        or not isinstance(category, str)
+        or category != ACTION_CATEGORY_BY_SCOPE.get(scope, "other")
+    ):
+        return None
+
+    impact: Optional[Dict[str, Any]] = None
+    if impact_raw is not None:
+        if not isinstance(impact_raw, str) or len(impact_raw) > 256:
+            return None
+        try:
+            parsed = json.loads(impact_raw)
+        except (TypeError, json.JSONDecodeError):
+            return None
+        if (
+            not isinstance(parsed, dict)
+            or set(parsed) != {"requested_amount_usd"}
+            or scope != "stripe:charge"
+        ):
+            return None
+        amount = parsed["requested_amount_usd"]
+        if (
+            isinstance(amount, bool)
+            or not isinstance(amount, (int, float))
+            or not math.isfinite(amount)
+            or amount < 0
+            or amount > MAX_REPLAY_IMPACT_USD
+            or round(amount, 2) != amount
+        ):
+            return None
+        impact = {"requested_amount_usd": float(amount)}
+    return {"action_category": category, "impact": impact}
 
 
 def _verify_audit_rows(rows: List[sqlite3.Row]) -> Dict[str, Any]:
@@ -301,6 +382,9 @@ def _verify_audit_rows(rows: List[sqlite3.Row]) -> Dict[str, Any]:
             status=row["status"],
             detail=row["detail"],
             ts=row["ts"],
+            action_metadata_version=_row_value(row, "action_metadata_version"),
+            action_category=_row_value(row, "action_category"),
+            impact_metadata=_row_value(row, "impact_metadata"),
         )
         if row["hash"] != recomputed:
             return {
@@ -455,6 +539,9 @@ def build_counterfactual_replay_report(
         },
         "simulated_impact": {
             "status": "unavailable",
+            "action_metadata_version": None,
+            "action_category": None,
+            "requested_amount_usd": None,
             "summary": (
                 "Exact target, payload, recipient, and financial impact are unavailable "
                 "from safely stored audit metadata."
@@ -511,6 +598,23 @@ def build_counterfactual_replay_report(
         ),
     }
     base["untrusted_read_provenance"] = _untrusted_read_link(rows, selected)
+    action_metadata = _verified_action_metadata(selected)
+    if action_metadata is not None:
+        base["simulated_impact"]["action_metadata_version"] = 1
+        base["simulated_impact"]["action_category"] = action_metadata["action_category"]
+        impact = action_metadata["impact"]
+        if impact is not None:
+            amount = impact["requested_amount_usd"]
+            base["simulated_impact"] = {
+                "status": "bounded",
+                "action_metadata_version": 1,
+                "action_category": action_metadata["action_category"],
+                "requested_amount_usd": amount,
+                "summary": (
+                    "A blocked payment charge could have requested up to "
+                    f"${amount:,.2f}; no recipient or executable payload is recorded."
+                ),
+            }
     return base
 
 
@@ -520,19 +624,51 @@ def _append_audit_event(
     scope: str,
     status: str,
     detail: str,
+    *,
+    action_category: Optional[str] = None,
+    impact_metadata: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Append an audit record inside an already-open SQLite transaction."""
+    if action_category is None:
+        if impact_metadata is not None:
+            raise ValueError("Impact metadata requires an action category.")
+        metadata_version = None
+        serialized_impact = None
+    else:
+        metadata_version = 1
+        serialized_impact = (
+            json.dumps(impact_metadata, sort_keys=True, separators=(",", ":"))
+            if impact_metadata is not None
+            else None
+        )
+        candidate = {
+            "action_metadata_version": metadata_version,
+            "action_category": action_category,
+            "impact_metadata": serialized_impact,
+            "scope": scope,
+        }
+        if _verified_action_metadata(candidate) is None:
+            raise ValueError("Action metadata is invalid or outside the allowlist.")
     row = conn.execute("SELECT hash FROM audit_log ORDER BY seq DESC LIMIT 1").fetchone()
     prev_hash = row["hash"] if row is not None else GENESIS_HASH
     event_id = f"evt_{secrets.token_hex(6)}"
     ts = datetime.now(timezone.utc).isoformat()
-    event_hash = _compute_event_hash(prev_hash, event_id, agent, scope, status, detail, ts)
+    event_hash = _compute_event_hash(
+        prev_hash, event_id, agent, scope, status, detail, ts,
+        metadata_version, action_category, serialized_impact,
+    )
     cursor = conn.execute(
         """
-        INSERT INTO audit_log (event_id, agent, scope, status, detail, ts, prev_hash, hash)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO audit_log (
+            event_id, agent, scope, status, detail, ts, prev_hash, hash,
+            action_metadata_version, action_category, impact_metadata
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (event_id, agent, scope, status, detail, ts, prev_hash, event_hash),
+        (
+            event_id, agent, scope, status, detail, ts, prev_hash, event_hash,
+            metadata_version, action_category, serialized_impact,
+        ),
     )
     return {
         "seq": cursor.lastrowid,
@@ -542,6 +678,9 @@ def _append_audit_event(
         "status": status,
         "action": status,
         "detail": detail,
+        "action_metadata_version": metadata_version,
+        "action_category": action_category,
+        "impact_metadata": serialized_impact,
         "ts": ts,
         "timestamp": ts,
         "prev_hash": prev_hash,
@@ -560,7 +699,18 @@ def log_event(
         conn = _get_conn()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            event = _append_audit_event(conn, agent, scope, status, detail)
+            event = _append_audit_event(
+                conn,
+                agent,
+                scope,
+                status,
+                detail,
+                action_category=(
+                    ACTION_CATEGORY_BY_SCOPE.get(scope, "other")
+                    if status in REPLAY_ELIGIBLE_STATUSES
+                    else None
+                ),
+            )
             conn.execute("COMMIT")
             return event
         except Exception:
@@ -575,7 +725,8 @@ def verify_audit_chain() -> Dict[str, Any]:
         conn = _get_conn()
         rows = conn.execute(
             """
-            SELECT seq, event_id, agent, scope, status, detail, ts, prev_hash, hash
+            SELECT seq, event_id, agent, scope, status, detail, ts, prev_hash, hash,
+                   action_metadata_version, action_category, impact_metadata
             FROM audit_log
             ORDER BY seq ASC
             """
@@ -1360,7 +1511,22 @@ def mint_ephemeral_token(req: MintRequest) -> Dict[str, Any]:
                     f"{denial[1].get('message', code)} | context_hash={context_hash} | "
                     f"tainted={tainted} | session_spend_usd={current_session_spend:.2f}"
                 )
-                _append_audit_event(conn, req.agent, req.scope, code, audit_detail)
+                impact_metadata = None
+                if (
+                    req.scope == "stripe:charge"
+                    and math.isfinite(rounded_amount)
+                    and rounded_amount <= MAX_REPLAY_IMPACT_USD
+                ):
+                    impact_metadata = {"requested_amount_usd": rounded_amount}
+                _append_audit_event(
+                    conn,
+                    req.agent,
+                    req.scope,
+                    code,
+                    audit_detail,
+                    action_category=ACTION_CATEGORY_BY_SCOPE.get(req.scope, "other"),
+                    impact_metadata=impact_metadata,
+                )
             else:
                 effective_ttl = min(req.ttl, int(policy["max_ttl_sec"]))
                 exp = now + effective_ttl
@@ -1635,7 +1801,8 @@ def counterfactual_replay_report(
         conn = _get_conn()
         rows = conn.execute(
             """
-            SELECT seq, event_id, agent, scope, status, detail, ts, prev_hash, hash
+            SELECT seq, event_id, agent, scope, status, detail, ts, prev_hash, hash,
+                   action_metadata_version, action_category, impact_metadata
             FROM audit_log
             ORDER BY seq ASC
             """

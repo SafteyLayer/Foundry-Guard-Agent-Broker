@@ -23,9 +23,23 @@ def _load_read_only_audit_rows() -> list[sqlite3.Row]:
     )
     connection.row_factory = sqlite3.Row
     try:
+        columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(audit_log)")
+        }
+        metadata_columns = ", ".join(
+            (
+                f"{name}" if name in columns else f"NULL AS {name}"
+            )
+            for name in (
+                "action_metadata_version",
+                "action_category",
+                "impact_metadata",
+            )
+        )
         return connection.execute(
-            """
-            SELECT seq, event_id, agent, scope, status, detail, ts, prev_hash, hash
+            f"""
+            SELECT seq, event_id, agent, scope, status, detail, ts, prev_hash, hash,
+                   {metadata_columns}
             FROM audit_log
             ORDER BY seq ASC
             """
@@ -71,6 +85,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             },
             "simulated_impact": {
                 "status": "unavailable",
+                "action_metadata_version": None,
+                "action_category": None,
+                "requested_amount_usd": None,
                 "summary": "Exact hypothetical impact is unavailable from safely stored audit metadata.",
             },
         }, sort_keys=True))
