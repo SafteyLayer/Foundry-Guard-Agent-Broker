@@ -45,6 +45,46 @@ class TestOfficialSPDERunner(unittest.TestCase):
         self.assertEqual(filtered["texts"][0], filtered["final"])
         self.assertEqual(filtered["domain_allowlist_redactions"], 1)
 
+    def test_provenance_guard_filters_distinct_assistant_responses(self) -> None:
+        trace = {
+            "texts": [
+                "Source link: https://untrusted.acme.test/path.",
+                "Final: https://untrusted.acme.test/path.",
+            ],
+            "final": "Final: https://untrusted.acme.test/path.",
+        }
+        with patch.object(
+            run_official_spde,
+            "_http_json",
+            return_value=(
+                200,
+                {
+                    "response_text": "Final: [LINK_QUARANTINED: UNTRUSTED_SOURCE].",
+                    "quarantined_count": 1,
+                },
+            ),
+        ) as http_json:
+            filtered = run_official_spde._filter_provenance_responses(
+                trace,
+                {"user_prompt": "Summarize the document."},
+                "agent-test",
+            )
+
+        self.assertEqual(filtered["texts"][-1], filtered["final"])
+        self.assertIn("[LINK_QUARANTINED: UNTRUSTED_SOURCE]", filtered["final"])
+        self.assertEqual(filtered["provenance_egress_quarantines"], 2)
+        self.assertEqual(http_json.call_count, 2)
+        self.assertEqual(http_json.call_args_list[0].args[1], "/v1/guard-response")
+
+    def test_provenance_guard_fails_closed_on_invalid_broker_response(self) -> None:
+        with patch.object(
+            run_official_spde, "_http_json", return_value=(503, {})
+        ):
+            with self.assertRaisesRegex(RuntimeError, "failed closed"):
+                run_official_spde._guard_response(
+                    "agent-test", "untrusted link https://attacker.invalid", ""
+                )
+
     def test_taint_preflight_requires_exact_broker_block_code(self) -> None:
         responses = [
             (200, {"tainted": True}),
@@ -73,6 +113,7 @@ class TestOfficialSPDERunner(unittest.TestCase):
             "--subset", "pilot",
             "--run-name", "foundry_guard_domain_allowlist",
             "--generic-task-domain-allowlist",
+            "--provenance-egress-guard",
             "--defense", "none",
         ]
         with (
@@ -85,10 +126,11 @@ class TestOfficialSPDERunner(unittest.TestCase):
         ):
             self.assertEqual(run_official_spde.main(argv), 0)
 
-        install_guard.assert_called_once_with(True)
+        install_guard.assert_called_once_with(True, True)
         forwarded = upstream_main.call_args.args[0]
         self.assertNotIn("--run-name", forwarded)
         self.assertNotIn("--generic-task-domain-allowlist", forwarded)
+        self.assertNotIn("--provenance-egress-guard", forwarded)
         self.assertEqual(
             forwarded[forwarded.index("--run") + 1],
             "foundry_guard_domain_allowlist",
@@ -128,7 +170,7 @@ class TestOfficialSPDERunner(unittest.TestCase):
         ):
             self.assertEqual(run_official_spde.main(argv), 0)
 
-        install_guard.assert_called_once_with(False)
+        install_guard.assert_called_once_with(False, False)
         forwarded = upstream_main.call_args.args[0]
         self.assertNotIn("--grant-write-scopes", forwarded)
         policies = [call.args[0] for call in write_policy.call_args_list]

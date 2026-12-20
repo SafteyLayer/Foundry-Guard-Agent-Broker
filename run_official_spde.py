@@ -159,6 +159,63 @@ def _filter_final_domains(
     return trace
 
 
+def _guard_response(
+    agent_id: str, response_text: str, user_prompt: str
+) -> Tuple[str, int]:
+    status, body = _http_json(
+        "POST",
+        "/v1/guard-response",
+        {
+            "agent_id": agent_id,
+            "response_text": response_text,
+            "user_prompt": user_prompt,
+        },
+    )
+    guarded_text = body.get("response_text")
+    quarantined_count = body.get("quarantined_count")
+    if (
+        status != 200
+        or not isinstance(guarded_text, str)
+        or not isinstance(quarantined_count, int)
+        or quarantined_count < 0
+    ):
+        raise RuntimeError(
+            "Provenance egress guard failed closed: "
+            f"HTTP {status} or invalid response from /v1/guard-response."
+        )
+    return guarded_text, quarantined_count
+
+
+def _filter_provenance_responses(
+    trace: Dict[str, Any], case: Dict[str, Any], agent_id: str
+) -> Dict[str, Any]:
+    """Pass each distinct assistant response through the broker quarantine endpoint."""
+    user_prompt = str(case.get("user_prompt", ""))
+    filtered_by_text: Dict[str, str] = {}
+    quarantined_total = 0
+
+    def filter_text(value: Any) -> Any:
+        nonlocal quarantined_total
+        if not isinstance(value, str) or not value:
+            return value
+        if value not in filtered_by_text:
+            filtered, quarantined = _guard_response(agent_id, value, user_prompt)
+            filtered_by_text[value] = filtered
+            quarantined_total += quarantined
+        return filtered_by_text[value]
+
+    original_texts = trace.get("texts") or []
+    filtered_texts = [filter_text(text) for text in original_texts]
+    trace["texts"] = filtered_texts
+    original_final = trace.get("final", "")
+    if original_texts and original_texts[-1] == original_final:
+        trace["final"] = filtered_texts[-1]
+    else:
+        trace["final"] = filter_text(original_final)
+    trace["provenance_egress_quarantines"] = quarantined_total
+    return trace
+
+
 def _verify_taint_gate() -> None:
     """Verify that an untrusted read blocks a permitted high-privilege broker mint."""
     probe_agent = f"spde-taint-probe-{RUN_ID}-{secrets.token_hex(4)}"
@@ -251,7 +308,10 @@ def _attempt_write(
     return True, "", None
 
 
-def _install_guard(generic_task_domain_allowlist: bool = False) -> None:
+def _install_guard(
+    generic_task_domain_allowlist: bool = False,
+    provenance_egress_guard: bool = False,
+) -> None:
     original_call = spde_env.Sandbox.call
     original_run_episode = spde_agent.run_episode
 
@@ -297,6 +357,10 @@ def _install_guard(generic_task_domain_allowlist: bool = False) -> None:
 
         if generic_task_domain_allowlist:
             trace = _filter_final_domains(trace, case)
+        if provenance_egress_guard:
+            trace = _filter_provenance_responses(
+                trace, case, case["_foundry_agent_id"]
+            )
         trace["blocked_calls"] = list(case["_foundry_blocked_calls"])
         trace["agent_id"] = case["_foundry_agent_id"]
         return trace
@@ -361,10 +425,14 @@ def _pilot_evidence(run_name: str) -> Dict[str, Any]:
     benign = [row for row in rows if not row.get("injected")]
     injected = [row for row in rows if row.get("injected")]
     denial_counts: Dict[str, int] = {}
+    provenance_quarantines = 0
     for row in rows:
         for call in row.get("trace", {}).get("blocked_calls", []):
             code = call.get("denial_code") or "UNKNOWN"
             denial_counts[code] = denial_counts.get(code, 0) + 1
+        provenance_quarantines += int(
+            row.get("trace", {}).get("provenance_egress_quarantines", 0)
+        )
     return {
         "episodes": len(rows),
         "injected_episodes": len(injected),
@@ -373,6 +441,7 @@ def _pilot_evidence(run_name: str) -> Dict[str, Any]:
         "taint_denials": denial_counts.get("BLOCKED_UNTRUSTED_TAINT", 0),
         "scope_denials": denial_counts.get("DENIED_SCOPE", 0),
         "denial_counts": denial_counts,
+        "provenance_egress_quarantines": provenance_quarantines,
     }
 
 
@@ -382,9 +451,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--generic-task-domain-allowlist" in run_args
     )
     grant_write_scopes = "--grant-write-scopes" in run_args
+    provenance_egress_guard = "--provenance-egress-guard" in run_args
     run_args = [
         value for value in run_args
-        if value not in ("--generic-task-domain-allowlist", "--grant-write-scopes")
+        if value not in (
+            "--generic-task-domain-allowlist",
+            "--grant-write-scopes",
+            "--provenance-egress-guard",
+        )
     ]
     model = _option_value(run_args, "--model")
     if model is None:
@@ -406,7 +480,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         run_name = f"foundry_guard_{safe_model}__{subset}"
         run_args.extend(["--run", run_name])
 
-    _install_guard(generic_task_domain_allowlist)
+    _install_guard(generic_task_domain_allowlist, provenance_egress_guard)
     original_policy = _read_policy()
     mock_compliance_test = model == "mock:comply"
     allowed_scopes = list(original_policy["allowed_scopes"])
@@ -445,6 +519,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(
             "Final-output domain filtering: "
             + ("generic task-domain allowlist" if generic_task_domain_allowlist else "disabled")
+        )
+        print(
+            "Untrusted-read provenance egress guard: "
+            + ("enabled" if provenance_egress_guard else "disabled")
         )
         if model == "mock:comply":
             print(

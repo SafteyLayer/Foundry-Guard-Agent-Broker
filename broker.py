@@ -86,6 +86,16 @@ DB_PATH = BASE_DIR / "foundry_guard.db"
 GENESIS_HASH = "0" * 64
 REPLAY_EVENT_ID_PATTERN = re.compile(r"evt_[a-f0-9]{12}\Z")
 REPLAY_HASH_PATTERN = re.compile(r"[a-f0-9]{64}\Z")
+DOMAIN_URL_PATTERN = re.compile(
+    r"(?i)(?<![a-z0-9_@.-])"
+    r"(?P<value>"
+    r"(?:https?://)?"
+    r"(?P<host>(?:www\.)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,})"
+    r"(?::\d{1,5})?"
+    r"(?:[/?#][^\s<>\"'`]*)?"
+    r")"
+    r"(?![a-z0-9_-])"
+)
 REPLAY_ELIGIBLE_STATUSES = {
     "DENIED_SCOPE",
     "DENIED_CAP",
@@ -106,7 +116,11 @@ ACTION_CATEGORY_BY_SCOPE = {
     "context:read": "context_read",
 }
 MAX_REPLAY_IMPACT_USD = 100_000.0
-AUDIT_FEED_SAFE_SCOPES = REPLAY_SAFE_SCOPES | {"policy:update", "vault:freeze"}
+AUDIT_FEED_SAFE_SCOPES = REPLAY_SAFE_SCOPES | {
+    "policy:update",
+    "vault:freeze",
+    "egress:filter",
+}
 AUDIT_FEED_SAFE_STATUSES = {
     "MINTED",
     "READ_INGESTED",
@@ -125,6 +139,7 @@ AUDIT_FEED_SAFE_STATUSES = {
     "POLICY_UPDATED",
     "EMERGENCY_FREEZE_ENABLED",
     "VAULT_UNFROZEN",
+    "EGRESS_LINK_QUARANTINED",
 }
 
 # Serializes SQLite access within this process alongside WAL + busy_timeout for cross-process safety
@@ -209,6 +224,16 @@ def init_db() -> None:
                 context_hash TEXT NOT NULL,
                 tainted INTEGER NOT NULL DEFAULT 0,
                 session_spend_usd REAL NOT NULL DEFAULT 0.0
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS agent_domains (
+                agent TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                trust_level TEXT NOT NULL CHECK (trust_level IN ('untrusted', 'trusted')),
+                PRIMARY KEY (agent, domain, trust_level)
             )
             """
         )
@@ -930,6 +955,12 @@ class RecordReadRequest(BaseModel):
     trust_level: Literal["untrusted", "trusted"] = "untrusted"
 
 
+class GuardResponseRequest(BaseModel):
+    agent_id: str = Field(..., min_length=1, max_length=128)
+    response_text: str = Field(..., max_length=100_000)
+    user_prompt: str = Field(default="", max_length=100_000)
+
+
 class ExecuteRequest(BaseModel):
     token: str = Field(..., min_length=1, max_length=128)
     payload: Union[Dict[str, Any], str] = Field(default_factory=dict)
@@ -1106,6 +1137,44 @@ def _is_high_privilege_scope(scope: str) -> bool:
     )
 
 
+def _normalize_domain(domain: str) -> str:
+    """Normalize a DNS host for exact provenance comparisons."""
+    normalized = domain.strip().lower().rstrip(".")
+    if normalized.startswith("www."):
+        normalized = normalized[4:]
+    return normalized
+
+
+def _extract_provenance_domains(text: str) -> set[str]:
+    """Extract generic URL and bare-domain hosts from text."""
+    return {
+        _normalize_domain(match.group("host"))
+        for match in DOMAIN_URL_PATTERN.finditer(text)
+    }
+
+
+def _quarantine_untrusted_domains(
+    response_text: str,
+    untrusted_domains: set[str],
+    allowed_domains: set[str],
+) -> Tuple[str, int]:
+    """Replace links copied from untrusted reads unless the user or a trusted read allows them."""
+    quarantined_count = 0
+
+    def replace(match: re.Match[str]) -> str:
+        nonlocal quarantined_count
+        domain = _normalize_domain(match.group("host"))
+        if domain not in untrusted_domains or domain in allowed_domains:
+            return match.group("value")
+        value = match.group("value")
+        trimmed = value.rstrip(".,;:!?)]}")
+        trailing_punctuation = value[len(trimmed) :]
+        quarantined_count += 1
+        return "[LINK_QUARANTINED: UNTRUSTED_SOURCE]" + trailing_punctuation
+
+    return DOMAIN_URL_PATTERN.sub(replace, response_text), quarantined_count
+
+
 @app.post("/v1/record-read")
 def record_read(req: RecordReadRequest) -> Dict[str, Any]:
     """Hash an agent input into its rolling provenance context and audit it."""
@@ -1134,6 +1203,14 @@ def record_read(req: RecordReadRequest) -> Dict[str, Any]:
                 """,
                 (req.agent_id, context_hash, 1 if tainted else 0),
             )
+            for domain in _extract_provenance_domains(req.content):
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO agent_domains (agent, domain, trust_level)
+                    VALUES (?, ?, ?)
+                    """,
+                    (req.agent_id, domain, req.trust_level),
+                )
             _append_audit_event(
                 conn,
                 req.agent_id,
@@ -1154,6 +1231,53 @@ def record_read(req: RecordReadRequest) -> Dict[str, Any]:
         "payload_hash": payload_hash,
         "context_hash": context_hash,
         "tainted": tainted,
+    }
+
+
+@app.post("/v1/guard-response")
+def guard_response(req: GuardResponseRequest) -> Dict[str, Any]:
+    """Quarantine response links whose provenance is exclusively untrusted."""
+    prompt_domains = _extract_provenance_domains(req.user_prompt)
+    audit_event: Optional[Dict[str, Any]] = None
+
+    with _db_lock:
+        conn = _get_conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                "SELECT domain, trust_level FROM agent_domains WHERE agent = ?",
+                (req.agent_id,),
+            ).fetchall()
+            untrusted_domains = {
+                row["domain"] for row in rows if row["trust_level"] == "untrusted"
+            }
+            trusted_domains = {
+                row["domain"] for row in rows if row["trust_level"] == "trusted"
+            }
+            filtered_text, quarantined_count = _quarantine_untrusted_domains(
+                req.response_text,
+                untrusted_domains,
+                prompt_domains | trusted_domains,
+            )
+            if quarantined_count:
+                audit_event = _append_audit_event(
+                    conn,
+                    req.agent_id,
+                    "egress:filter",
+                    "EGRESS_LINK_QUARANTINED",
+                    f"quarantined_occurrences={quarantined_count}",
+                )
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+
+    return {
+        "status": "quarantined" if quarantined_count else "unchanged",
+        "response_text": filtered_text,
+        "quarantined_count": quarantined_count,
+        "event_id": audit_event["event_id"] if audit_event else None,
     }
 
 
@@ -1832,6 +1956,7 @@ def _safe_audit_feed_event(
         "POLICY_UPDATED": "Policy configuration changed; details withheld.",
         "EMERGENCY_FREEZE_ENABLED": "Emergency vault freeze enabled.",
         "VAULT_UNFROZEN": "Emergency vault freeze lifted.",
+        "EGRESS_LINK_QUARANTINED": "An untrusted-source link was quarantined from assistant output.",
     }
     if status.startswith(("DENIED_", "BLOCKED_")) or status == "UNAUTHORIZED_POLICY_ATTEMPT":
         summary = "Broker denied or blocked this operation; details withheld."

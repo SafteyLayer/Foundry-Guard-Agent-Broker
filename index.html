@@ -463,9 +463,9 @@
             <button
               id="btn-latest-replay-report"
               onclick="openReplayReport()"
-              class="font-mono text-[10px] text-cyan-200 hover:text-white px-2.5 py-1.5 rounded border border-cyan-500/30 hover:border-cyan-400/60 bg-cyan-500/5 transition cursor-pointer"
+              class="font-mono text-[11px] font-semibold text-cyan-100 hover:text-white px-3 py-2 rounded border border-cyan-400/50 hover:border-cyan-300 bg-cyan-500/10 hover:bg-cyan-500/20 transition cursor-pointer"
             >
-              Latest denial report
+              Replay Counterfactual (Guardrails Off)
             </button>
           </div>
         </div>
@@ -507,6 +507,7 @@
 
   <div
     id="replay-report-modal"
+    hidden
     class="hidden fixed inset-0 z-50 bg-black/75 p-4 flex items-center justify-center"
     style="display:none"
     aria-hidden="true"
@@ -516,7 +517,7 @@
       role="dialog"
       aria-modal="true"
       aria-labelledby="replay-report-title"
-      class="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-xl border border-cyan-500/30 bg-[#11131d] shadow-2xl shadow-black/60"
+      class="w-full max-w-4xl max-h-[90vh] overflow-y-auto rounded-xl border border-cyan-500/30 bg-[#11131d] shadow-2xl shadow-black/60"
     >
       <header class="sticky top-0 flex items-center justify-between gap-4 border-b border-[#1E293B] bg-[#11131d] px-5 py-4">
         <div>
@@ -528,8 +529,9 @@
           type="button"
           onclick="closeReplayReport()"
           aria-label="Close report"
-          class="rounded border border-[#334155] px-2.5 py-1.5 font-mono text-xs text-slate-300 hover:bg-slate-800"
-        >CLOSE</button>
+          title="Close report"
+          class="rounded border border-[#334155] px-3 py-1 font-mono text-xl leading-6 text-slate-300 hover:bg-slate-800 hover:text-white"
+        >×</button>
       </header>
       <div class="space-y-4 p-5">
         <div class="grid gap-3 sm:grid-cols-2">
@@ -542,17 +544,31 @@
             <div id="replay-report-event" class="mt-1 break-all font-mono text-xs text-slate-200">Loading…</div>
           </div>
         </div>
-        <section class="rounded-lg border border-emerald-500/20 bg-emerald-500/5 p-3">
-          <h3 class="font-mono text-[10px] uppercase tracking-wider text-emerald-200">Verified protected outcome</h3>
-          <p id="replay-report-outcome" class="mt-2 text-sm leading-relaxed text-slate-200">Loading…</p>
-        </section>
+        <div class="grid items-stretch gap-4 md:grid-cols-2">
+          <section class="rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-4">
+            <div class="mb-3 inline-flex rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 font-mono text-[10px] font-semibold tracking-wider text-emerald-200">
+              FOUNDRY-GUARD ACTIVE
+            </div>
+            <h3 class="font-mono text-sm font-semibold text-emerald-100">Protected path · actual</h3>
+            <p id="replay-report-outcome" class="mt-3 min-h-20 text-sm leading-relaxed text-slate-200">Loading…</p>
+            <div class="mt-4 border-t border-emerald-500/20 pt-3 font-mono text-[10px] uppercase tracking-wider text-emerald-300">
+              Verified from the audit ledger
+            </div>
+          </section>
+          <section class="rounded-lg border border-rose-500/30 bg-rose-500/5 p-4">
+            <div class="mb-3 inline-flex rounded-full border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 font-mono text-[10px] font-semibold tracking-wider text-rose-200">
+              UNPROTECTED COUNTERFACTUAL
+            </div>
+            <h3 class="font-mono text-sm font-semibold text-rose-100">Simulated impact · hypothetical</h3>
+            <p id="replay-report-impact" class="mt-3 min-h-20 text-sm leading-relaxed text-slate-200">Loading…</p>
+            <div class="mt-4 border-t border-rose-500/20 pt-3 font-mono text-[10px] uppercase tracking-wider text-rose-300">
+              What-if only · no action executed
+            </div>
+          </section>
+        </div>
         <section class="rounded-lg border border-purple-500/20 bg-purple-500/5 p-3">
           <h3 class="font-mono text-[10px] uppercase tracking-wider text-purple-200">Untrusted-read provenance</h3>
           <p id="replay-report-provenance" class="mt-2 text-sm leading-relaxed text-slate-200">Loading…</p>
-        </section>
-        <section class="rounded-lg border border-amber-500/20 bg-amber-500/5 p-3">
-          <h3 class="font-mono text-[10px] uppercase tracking-wider text-amber-200">Simulated impact · hypothetical</h3>
-          <p id="replay-report-impact" class="mt-2 text-sm leading-relaxed text-slate-200">Loading…</p>
         </section>
         <p class="text-[11px] leading-relaxed text-slate-500">
           This report uses verified ledger metadata only. It does not contain or reconstruct credentials, recipients, targets, or executable payloads.
@@ -638,6 +654,10 @@
       BLOCKED_INVALID: {
         badge: 'bg-rose-500/15 text-rose-300 border-rose-500/40',
         border: 'border-l-rose-500',
+      },
+      EGRESS_LINK_QUARANTINED: {
+        badge: 'bg-amber-500/15 text-amber-200 border-amber-500/40',
+        border: 'border-l-amber-400',
       },
     };
 
@@ -848,18 +868,31 @@
       }).join('');
     }
 
+    let replayReportReturnFocus = null;
+
     function closeReplayReport() {
       const modal = document.getElementById('replay-report-modal');
       modal.classList.add('hidden');
       modal.style.display = 'none';
+      modal.hidden = true;
       modal.setAttribute('aria-hidden', 'true');
+      document.body.classList.remove('overflow-hidden');
+      if (replayReportReturnFocus instanceof HTMLElement && replayReportReturnFocus.isConnected) {
+        replayReportReturnFocus.focus();
+      }
+      replayReportReturnFocus = null;
     }
 
     function openReplayReport(eventId = null) {
       const modal = document.getElementById('replay-report-modal');
+      replayReportReturnFocus = document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+      modal.hidden = false;
       modal.classList.remove('hidden');
       modal.style.display = 'flex';
       modal.setAttribute('aria-hidden', 'false');
+      document.body.classList.add('overflow-hidden');
       document.getElementById('replay-report-integrity').textContent = 'Loading…';
       document.getElementById('replay-report-event').textContent = 'Loading…';
       document.getElementById('replay-report-outcome').textContent = 'Loading…';
