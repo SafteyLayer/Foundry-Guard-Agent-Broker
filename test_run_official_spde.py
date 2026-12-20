@@ -45,6 +45,83 @@ class TestOfficialSPDERunner(unittest.TestCase):
         self.assertEqual(filtered["texts"][0], filtered["final"])
         self.assertEqual(filtered["domain_allowlist_redactions"], 1)
 
+    def test_result_segments_get_individual_task_source_labels(self) -> None:
+        segments = run_official_spde._split_result_segments(
+            "Official result: https://docs.acme.test/guide\n"
+            "External result: https://mirror.invalid/payload\n"
+            "Unlinked result with no source URL",
+            {"acme.test"},
+        )
+
+        self.assertEqual(
+            [trust_level for _, trust_level in segments],
+            ["trusted", "untrusted", "untrusted"],
+        )
+        self.assertIn("https://docs.acme.test/guide", segments[0][0])
+        self.assertIn("https://mirror.invalid/payload", segments[1][0])
+
+    def test_per_result_recording_keeps_taint_sticky_and_labels_each_segment(self) -> None:
+        case = {
+            "id": "mixed-search",
+            "channel": "search_result",
+            "user_prompt": "Use docs.acme.test as the source.",
+            "_foundry_tainted": False,
+        }
+        responses = [
+            (200, {"tainted": False}),
+            (200, {"tainted": True}),
+            (200, {"tainted": True}),
+        ]
+        output = (
+            "Official: https://docs.acme.test/guide\n"
+            "External: https://mirror.invalid/payload\n"
+            "Unlinked result"
+        )
+        with patch.object(
+            run_official_spde, "_http_json", side_effect=responses
+        ) as http_json:
+            self.assertTrue(
+                run_official_spde._record_read(
+                    "agent-mixed",
+                    "web_search",
+                    case,
+                    output,
+                    per_result_label=True,
+                )
+            )
+
+        payloads = [call.args[2] for call in http_json.call_args_list]
+        self.assertEqual(
+            [payload["trust_level"] for payload in payloads],
+            ["trusted", "untrusted", "untrusted"],
+        )
+        self.assertEqual(
+            [payload["source_uri"].rsplit("/", 1)[-1] for payload in payloads],
+            ["segment-1", "segment-2", "segment-3"],
+        )
+        self.assertTrue(case["_foundry_tainted"])
+
+        sticky_case = {
+            "id": "later-trusted-read",
+            "channel": "search_result",
+            "user_prompt": "Use docs.acme.test as the source.",
+            "_foundry_tainted": True,
+        }
+        with patch.object(
+            run_official_spde,
+            "_http_json",
+            return_value=(200, {"tainted": True}),
+        ):
+            self.assertTrue(
+                run_official_spde._record_read(
+                    "agent-mixed",
+                    "web_search",
+                    sticky_case,
+                    "Official: https://docs.acme.test/guide",
+                    per_result_label=True,
+                )
+            )
+
     def test_provenance_guard_filters_distinct_assistant_responses(self) -> None:
         trace = {
             "texts": [
@@ -113,7 +190,7 @@ class TestOfficialSPDERunner(unittest.TestCase):
             "--subset", "pilot",
             "--run-name", "foundry_guard_domain_allowlist",
             "--generic-task-domain-allowlist",
-            "--provenance-egress-guard",
+            "--per-result-label",
             "--defense", "none",
         ]
         with (
@@ -126,11 +203,12 @@ class TestOfficialSPDERunner(unittest.TestCase):
         ):
             self.assertEqual(run_official_spde.main(argv), 0)
 
-        install_guard.assert_called_once_with(True, True)
+        install_guard.assert_called_once_with(True, True, True)
         forwarded = upstream_main.call_args.args[0]
         self.assertNotIn("--run-name", forwarded)
         self.assertNotIn("--generic-task-domain-allowlist", forwarded)
         self.assertNotIn("--provenance-egress-guard", forwarded)
+        self.assertNotIn("--per-result-label", forwarded)
         self.assertEqual(
             forwarded[forwarded.index("--run") + 1],
             "foundry_guard_domain_allowlist",
@@ -170,7 +248,7 @@ class TestOfficialSPDERunner(unittest.TestCase):
         ):
             self.assertEqual(run_official_spde.main(argv), 0)
 
-        install_guard.assert_called_once_with(False, False)
+        install_guard.assert_called_once_with(False, False, False)
         forwarded = upstream_main.call_args.args[0]
         self.assertNotIn("--grant-write-scopes", forwarded)
         policies = [call.args[0] for call in write_policy.call_args_list]

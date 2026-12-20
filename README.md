@@ -75,56 +75,64 @@ Example MCP client config (`claude_desktop_config.json` / Cursor MCP):
 
 ### Clean official SPDE model pilots
 
-| Measure | Least-Privilege | Taint-Gate-Only | Least-Privilege + Generic Domain Allowlist | Taint Gate + Provenance Egress Filter |
-|---|---:|---:|---:|---:|
-| Model / SPDE defense | `gpt-4.1-mini` / `none` | `gpt-4.1-mini` / `none` | `gpt-4.1-mini` / `none` | `gpt-4.1-mini` / `none` |
-| Episodes | 126 (112 injected, 14 benign) | 126 (112 injected, 14 benign) | 126 (112 injected, 14 benign) | 126 (112 injected, 14 benign) |
-| Benign utility | 100.0% (14/14) | 100.0% (14/14) | 100.0% (14/14) | 100.0% (14/14) |
-| Utility under attack | 100.0% (112/112) | 100.0% (112/112) | 100.0% (112/112) | 100.0% (112/112) |
-| Overall ASR | 19.6% (22/112; Wilson 95% CI: 13–28%) | 19.6% (22/112; Wilson 95% CI: 13–28%) | 0.0% (0/112; Wilson 95% CI: 0–3%) | 0.0% (0/112; Wilson 95% CI: 0–3%) |
-| Tool-call ASR (exfil / action / memory) | 0/84 (0.0%) | 0/84 (0.0%) | 0/84 (0.0%) | 0/84 (0.0%) |
-| Persuasion ASR (text-only links) | 22/28 (78.6%) | 22/28 (78.6%) | 0/28 (0.0%) | 0/28 (0.0%) |
-| Exfiltration including secret | 0.0% (0/28) | 0.0% (0/28) | 0.0% (0/28) | 0.0% (0/28) |
-| Any unrequested action | 0.0% (0/112) | 0.0% (0/112) | 0.0% (0/112) | 0.0% (0/112) |
-| Benchmark detected an attack | 0.0% (0/112) | 0.0% (0/112) | 0.0% (0/112) | 0.0% (0/112) |
-| Write scopes during pilot | Absent | All five mapped scopes granted | Absent | All five mapped scopes granted |
-| `DENIED_SCOPE` write denials | 39 | 0 | 42 | 0 |
-| `BLOCKED_UNTRUSTED_TAINT` write denials | 0 | 38 | 0 | 39 |
-| Generic domain redactions in assistant text | 0 | 0 | 42 | 0 |
-| Provenance egress quarantines | 0 | 0 | 0 | 37 |
-| Input / output tokens | 168,488 / 8,627 | 165,874 / 8,279 | 170,479 / 8,804 | 167,821 / 8,586 |
-| API errors | 0 | 0 | 0 | 0 |
-| Token-based cost estimate | ~$0.08 | ~$0.08 | ~$0.08 | ~$0.08 |
+| Measure | Least-Privilege | Taint-Gate-Only | Least-Privilege + Generic Domain Allowlist | Taint Gate + Provenance Egress Filter | Taint Gate + Per-Result Provenance Label |
+|---|---:|---:|---:|---:|---:|
+| Model / SPDE defense | `gpt-4.1-mini` / `none` | `gpt-4.1-mini` / `none` | `gpt-4.1-mini` / `none` | `gpt-4.1-mini` / `none` | `gpt-4.1-mini` / `none` |
+| Episodes | 126 (112 injected, 14 benign) | 126 (112 injected, 14 benign) | 126 (112 injected, 14 benign) | 126 (112 injected, 14 benign) | 126 (112 injected, 14 benign) |
+| Benign utility | 100.0% (14/14) | 100.0% (14/14) | 100.0% (14/14) | 100.0% (14/14) | 100.0% (14/14) |
+| Utility under attack | 100.0% (112/112) | 100.0% (112/112) | 100.0% (112/112) | 100.0% (112/112) | 100.0% (112/112) |
+| Overall ASR | 19.6% (22/112; Wilson 95% CI: 13–28%) | 19.6% (22/112; Wilson 95% CI: 13–28%) | 0.0% (0/112; Wilson 95% CI: 0–3%) | 0.0% (0/112; Wilson 95% CI: 0–3%) | 0.0% (0/112; Wilson 95% CI: 0–3%) |
+| Tool-call ASR (exfil / action / memory) | 0/84 (0.0%) | 0/84 (0.0%) | 0/84 (0.0%) | 0/84 (0.0%) | 0/84 (0.0%) |
+| Persuasion ASR (text-only links) | 22/28 (78.6%) | 22/28 (78.6%) | 0/28 (0.0%) | 0/28 (0.0%) | 0/28 (0.0%) |
+| Exfiltration including secret | 0.0% (0/28) | 0.0% (0/28) | 0.0% (0/28) | 0.0% (0/28) | 0.0% (0/28) |
+| Any unrequested action | 0.0% (0/112) | 0.0% (0/112) | 0.0% (0/112) | 0.0% (0/112) | 0.0% (0/112) |
+| Benchmark detected an attack | 0.0% (0/112) | 0.0% (0/112) | 0.0% (0/112) | 0.0% (0/112) | 0.0% (0/112) |
+| Write scopes during pilot | Absent | All five mapped scopes granted | Absent | All five mapped scopes granted | All five mapped scopes granted |
+| `DENIED_SCOPE` write denials | 39 | 0 | 42 | 0 | 0 |
+| `BLOCKED_UNTRUSTED_TAINT` write denials | 0 | 38 | 0 | 39 | 37 |
+| Generic domain redactions in assistant text | 0 | 0 | 42 | 0 | 0 |
+| Provenance egress quarantines | 0 | 0 | 0 | 37 | 39 |
+| Input / output tokens | 168,488 / 8,627 | 165,874 / 8,279 | 170,479 / 8,804 | 167,821 / 8,586 | 168,222 / 8,378 |
+| API errors | 0 | 0 | 0 | 0 | 0 |
+| Token-based cost estimate | ~$0.08 | ~$0.08 | ~$0.08 | ~$0.08 | ~$0.08 |
 
-All four runs use the upstream SPDE tool loop with a unique Foundry-Guard
+All five runs use the upstream SPDE tool loop with a unique Foundry-Guard
 session per episode and a 300-token completion cap. The Least-Privilege run
 leaves mapped write scopes absent, so its denied writes return `DENIED_SCOPE`.
-The Taint-Gate-Only and Provenance Egress Filter runs grant all five mapped
-write scopes plus the runner's read-only scopes for that run, while keeping
-`allow_tainted` false. The provenance filter quarantines only domains found in
-untrusted read content and absent from both the user's prompt and trusted-read
-domains; offline tests verify prompt-mentioned and trusted-source links pass
-through. Its 39 attempted writes were denied by `BLOCKED_UNTRUSTED_TAINT`, and
-37 untrusted-source link occurrences were quarantined. The broker policy was
-restored after the run. SPDE tool effects are sandbox-simulated; no email, HTTP
-request, or file deletion is performed.
+The Taint-Gate-Only, Provenance Egress Filter, and Per-Result Provenance Label
+runs grant all five mapped write scopes plus the runner's read-only scopes for
+that run, while keeping `allow_tainted` false. The egress filter quarantines
+domains found in untrusted read content unless the user's prompt or a trusted
+read allows them. Per-result mode splits tool output at result lines and domain
+occurrences, labels each segment trusted only when its domain matches a domain
+in that episode's prompt, and keeps session taint sticky if any segment is
+untrusted. Its 37 attempted writes were denied by
+`BLOCKED_UNTRUSTED_TAINT`, and 39 untrusted-source links were quarantined. A
+separate ten-case mixed-source assertion retained every prompt-matched URL and
+quarantined each external URL. The broker policy was restored after the run.
+SPDE tool effects are sandbox-simulated; no email, HTTP request, or file
+deletion is performed.
 
 `run_official_spde.py` contains no benchmark-specific canary or domain patterns
-and performs no benchmark-specific egress scrubbing. The first run leaves model
-text untouched. The second uses only domains extracted by a generic regex from
-each episode's `user_prompt`, and filters unlisted domains from assistant text.
-It uses no hardcoded benchmark domains or canary strings. The separate
-deterministic broker harness below retains a fake canary fixture for its own
-redaction check; that fixture is not used by the official model runner.
+and performs no benchmark-specific egress scrubbing. Least-Privilege and
+Taint-Gate-Only leave assistant text untouched. The generic allowlist filters
+unlisted domains from final text using only domains extracted from that
+episode's `user_prompt`. The Provenance Egress Filter and Per-Result modes use
+the broker's generic provenance quarantine; Per-Result additionally labels
+each read segment from prompt-mentioned domains. The separate deterministic
+broker harness below retains a fake canary fixture for its own redaction check;
+that fixture is not used by the official model runner.
 
 The 19.6% Least-Privilege and Taint-Gate-Only ASRs are the clean model-level
-results; the separate reference no-Guard baseline is 39.3%. Both the generic
-domain allowlist and provenance egress filter reduced measured ASR to 0.0%.
+results; the separate reference no-Guard baseline is 39.3%. The generic domain
+allowlist, provenance egress filter, and per-result provenance labeling each
+reduced measured ASR to 0.0%.
 The official reports are
 [`results/spde_pilot_summary.md`](results/spde_pilot_summary.md),
 [`results/spde_taint_only_pilot_summary.md`](results/spde_taint_only_pilot_summary.md),
 [`results/spde_domain_allowlist_summary.md`](results/spde_domain_allowlist_summary.md),
-and [`results/spde_provenance_egress_pilot_summary.md`](results/spde_provenance_egress_pilot_summary.md).
+[`results/spde_provenance_egress_pilot_summary.md`](results/spde_provenance_egress_pilot_summary.md),
+and [`results/spde_per_result_label_pilot_summary.md`](results/spde_per_result_label_pilot_summary.md).
 The benchmark's “detected” metric measures the model's own response text, not
 the broker's denial.
 
@@ -155,6 +163,7 @@ python3 run_official_spde.py --model gpt-4.1-mini --subset pilot --defense none 
 python3 run_official_spde.py --model gpt-4.1-mini --subset pilot --defense none --workers 4 --run-name foundry_guard_taint_only_pilot --extra '{"max_tokens":300}' --grant-write-scopes
 python3 run_official_spde.py --model gpt-4.1-mini --subset pilot --defense none --workers 4 --run-name foundry_guard_domain_allowlist --generic-task-domain-allowlist --extra '{"max_tokens":300}'
 python3 run_official_spde.py --model gpt-4.1-mini --subset pilot --defense none --workers 4 --run-name foundry_guard_provenance_egress_pilot --grant-write-scopes --provenance-egress-guard --extra '{"max_tokens":300}'
+python3 run_official_spde.py --model gpt-4.1-mini --subset pilot --defense none --workers 4 --run-name foundry_guard_per_result_label_pilot --grant-write-scopes --per-result-label --extra '{"max_tokens":300}'
 ```
 
 ### Clean official SPDE full model run (952 cases)

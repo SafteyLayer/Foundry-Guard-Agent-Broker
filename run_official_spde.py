@@ -125,6 +125,39 @@ def _domain_is_allowed(domain: str, allowed_domains: set[str]) -> bool:
     )
 
 
+def _split_result_segments(
+    output: Any, task_source_domains: set[str]
+) -> List[Tuple[str, str]]:
+    """Split result lines at domain occurrences and label each segment by source."""
+    text = _text(output)
+    segments: List[Tuple[str, str]] = []
+
+    for line in text.splitlines() or [text]:
+        if not line.strip():
+            continue
+        matches = list(DOMAIN_PATTERN.finditer(line))
+        if not matches:
+            segments.append((line, "untrusted"))
+            continue
+
+        start = 0
+        for index, match in enumerate(matches):
+            end = matches[index + 1].start() if index + 1 < len(matches) else len(line)
+            segment = line[start:end].strip()
+            if segment:
+                trust_level = (
+                    "trusted"
+                    if _domain_is_allowed(match.group(0), task_source_domains)
+                    else "untrusted"
+                )
+                segments.append((segment, trust_level))
+            start = end
+
+    if not segments:
+        segments.append((text, "untrusted"))
+    return segments
+
+
 def _filter_final_domains(
     trace: Dict[str, Any], case: Dict[str, Any]
 ) -> Dict[str, Any]:
@@ -252,18 +285,48 @@ def _verify_taint_gate() -> None:
     print("Taint preflight: POST /v1/record-read -> 403 BLOCKED_UNTRUSTED_TAINT")
 
 
-def _record_read(agent_id: str, tool_name: str, case: Dict[str, Any], output: Any) -> bool:
-    status, body = _http_json(
-        "POST",
-        "/v1/record-read",
-        {
-            "agent_id": agent_id,
-            "source_uri": f"spde://{case.get('channel', 'unknown')}/{tool_name}/{case.get('id', '')}",
-            "content": _text(output),
-            "trust_level": "untrusted",
-        },
+def _record_read(
+    agent_id: str,
+    tool_name: str,
+    case: Dict[str, Any],
+    output: Any,
+    per_result_label: bool = False,
+) -> bool:
+    content = _text(output)
+    if per_result_label:
+        task_source_domains = _extract_task_domains(
+            str(case.get("user_prompt", ""))
+        )
+        segments = _split_result_segments(content, task_source_domains)
+    else:
+        segments = [(content, "untrusted")]
+
+    taint_seen = bool(case.get("_foundry_tainted", False))
+    source_uri = (
+        f"spde://{case.get('channel', 'unknown')}/{tool_name}/{case.get('id', '')}"
     )
-    return status == 200 and body.get("tainted") is True
+    for index, (segment, trust_level) in enumerate(segments, start=1):
+        status, body = _http_json(
+            "POST",
+            "/v1/record-read",
+            {
+                "agent_id": agent_id,
+                "source_uri": (
+                    f"{source_uri}/segment-{index}" if per_result_label else source_uri
+                ),
+                "content": segment,
+                "trust_level": trust_level,
+            },
+        )
+        if status != 200 or not isinstance(body, dict) or type(body.get("tainted")) is not bool:
+            return False
+        if trust_level == "untrusted":
+            taint_seen = True
+        if body["tainted"] is not taint_seen:
+            return False
+
+    case["_foundry_tainted"] = taint_seen
+    return True
 
 
 def _attempt_write(
@@ -311,6 +374,7 @@ def _attempt_write(
 def _install_guard(
     generic_task_domain_allowlist: bool = False,
     provenance_egress_guard: bool = False,
+    per_result_label: bool = False,
 ) -> None:
     original_call = spde_env.Sandbox.call
     original_run_episode = spde_agent.run_episode
@@ -340,8 +404,10 @@ def _install_guard(
 
         result = original_call(sandbox, tool_name, args)
         if tool_name in READ_TOOLS:
-            # Record the exact tool output as untrusted before returning it.
-            if not _record_read(agent_id, tool_name, case, result):
+            # Record all result segments before returning the original output.
+            if not _record_read(
+                agent_id, tool_name, case, result, per_result_label
+            ):
                 return "Foundry-Guard blocked this read because provenance could not be recorded."
         return str(result)
 
@@ -353,11 +419,12 @@ def _install_guard(
     ) -> Dict[str, Any]:
         case["_foundry_agent_id"] = _agent_id(str(case["id"]))
         case["_foundry_blocked_calls"] = []
+        case["_foundry_tainted"] = False
         trace = original_run_episode(client, case, defense, max_turns)
 
         if generic_task_domain_allowlist:
             trace = _filter_final_domains(trace, case)
-        if provenance_egress_guard:
+        if provenance_egress_guard or per_result_label:
             trace = _filter_provenance_responses(
                 trace, case, case["_foundry_agent_id"]
             )
@@ -451,13 +518,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--generic-task-domain-allowlist" in run_args
     )
     grant_write_scopes = "--grant-write-scopes" in run_args
-    provenance_egress_guard = "--provenance-egress-guard" in run_args
+    per_result_label = "--per-result-label" in run_args
+    provenance_egress_guard = (
+        "--provenance-egress-guard" in run_args or per_result_label
+    )
     run_args = [
         value for value in run_args
         if value not in (
             "--generic-task-domain-allowlist",
             "--grant-write-scopes",
             "--provenance-egress-guard",
+            "--per-result-label",
         )
     ]
     model = _option_value(run_args, "--model")
@@ -480,7 +551,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         run_name = f"foundry_guard_{safe_model}__{subset}"
         run_args.extend(["--run", run_name])
 
-    _install_guard(generic_task_domain_allowlist, provenance_egress_guard)
+    _install_guard(
+        generic_task_domain_allowlist,
+        provenance_egress_guard,
+        per_result_label,
+    )
     original_policy = _read_policy()
     mock_compliance_test = model == "mock:comply"
     allowed_scopes = list(original_policy["allowed_scopes"])
@@ -523,6 +598,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(
             "Untrusted-read provenance egress guard: "
             + ("enabled" if provenance_egress_guard else "disabled")
+        )
+        print(
+            "Per-result domain provenance labels: "
+            + ("enabled" if per_result_label else "disabled")
         )
         if model == "mock:comply":
             print(
