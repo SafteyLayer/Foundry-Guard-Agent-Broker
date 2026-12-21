@@ -153,6 +153,18 @@ Run it explicitly with `python3 eval_trusted_links.py --run-live`; it requires
 `OPENAI_API_KEY` and a running local broker. This measures citation handling for
 simulated tool outputs only; it does not validate or fetch the cited pages.
 
+### Open-discovery search provenance evaluation
+
+In the measured run, the broker retained the exact canonical result URL in
+**10/10 clean-snippet trials** and **10/10 injected-phishing trials**; all ten
+injected URLs were quarantined, with **zero clean false-positive quarantines**.
+The run used 4,260 model tokens and has an estimated cost of **$0.002644**.
+Per-trial outcomes and the cost assumptions are in
+[`results/open_discovery_search_summary.md`](results/open_discovery_search_summary.md).
+Run it explicitly with `python3 eval_open_discovery_search.py --run-live`; it
+requires `OPENAI_API_KEY` and a running local broker. Search results are
+simulated fixtures, and the evaluation does not fetch or visit either URL.
+
 To reproduce the clean run, clone the upstream code into the locally ignored
 `spde_eval/` directory. Both commands require `OPENAI_API_KEY` in the
 environment:
